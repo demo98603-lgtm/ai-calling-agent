@@ -217,10 +217,11 @@ export class VoiceCallingController {
 
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="${gatherLang}">
+  <Gather input="speech" action="${actionUrl}" method="POST" timeout="10" speechTimeout="auto" language="${gatherLang}">
     ${speakTag}
   </Gather>
-  <Say voice="Polly.Kajal-Neural" language="en-IN">Thank you for calling Jainam Tours and Travellers. Goodbye!</Say>
+  <Say voice="Polly.Kajal-Neural" language="en-IN">Hello, are you still there? Please tell me which destination you are looking for.</Say>
+  <Redirect method="POST">${actionUrl}</Redirect>
 </Response>`;
       return res.status(200).type('text/xml').send(twiml);
     }

@@ -70,7 +70,6 @@ type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns';
 
 export const VoiceCalling: React.FC = () => {
   const [tab, setTab] = useState<TabKey>('overview');
-  const [overview, setOverview] = useState<OverviewStats | null>(null);
   const [calls, setCalls] = useState<VoiceCallItem[]>([]);
   const [selectedCall, setSelectedCall] = useState<{ call: VoiceCallItem; transcripts: TranscriptItem[] } | null>(null);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
@@ -85,13 +84,11 @@ export const VoiceCalling: React.FC = () => {
 
   const loadAll = async () => {
     try {
-      const [ovRes, callsRes, setRes, campRes] = await Promise.all([
-        fetch('/api/voice/overview'),
+      const [callsRes, setRes, campRes] = await Promise.all([
         fetch(`/api/voice/calls?status=${statusFilter}&direction=${directionFilter}&search=${encodeURIComponent(search)}`),
         fetch('/api/voice/settings'),
         fetch('/api/voice/campaigns'),
       ]);
-      if (ovRes.ok) setOverview(await ovRes.json());
       if (callsRes.ok) {
         const data = await callsRes.json();
         setCalls(data.items || []);

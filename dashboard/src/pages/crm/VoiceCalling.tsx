@@ -3,6 +3,7 @@ import { VoiceOverviewTab } from './VoiceOverviewTab';
 import { VoiceLiveCallsTab } from './VoiceLiveCallsTab';
 import { VoiceHistoryTab } from './VoiceHistoryTab';
 import { VoiceSettingsTab, type VoiceSettingsData } from './VoiceSettingsTab';
+import { VoiceCampaignsTab, type VoiceCampaignItem } from './VoiceCampaignsTab';
 import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
 
 interface VoiceCallItem {
@@ -23,17 +24,6 @@ interface VoiceCallItem {
   createdAt: string;
 }
 
-interface CampaignItem {
-  id: string;
-  name: string;
-  segment: string;
-  status: string;
-  maxRetries: number;
-  completedCount: number;
-  answeredCount: number;
-  qualifiedCount: number;
-}
-
 type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns';
 
 export const VoiceCalling: React.FC = () => {
@@ -41,9 +31,8 @@ export const VoiceCalling: React.FC = () => {
   const [calls, setCalls] = useState<VoiceCallItem[]>([]);
   const [selectedCall, setSelectedCall] = useState<CallDetailsPayload | null>(null);
   const [settings, setSettings] = useState<VoiceSettingsData | null>(null);
-  const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
+  const [campaigns, setCampaigns] = useState<VoiceCampaignItem[]>([]);
   const [outboundPhone, setOutboundPhone] = useState('');
-  const [campaignName, setCampaignName] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
 
   const loadAll = async () => {
@@ -115,22 +104,6 @@ export const VoiceCalling: React.FC = () => {
     });
     if (res.ok) {
       setStatusMsg('AI Voice Agent settings saved.');
-    }
-  };
-
-  const handleCreateCampaign = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!campaignName.trim()) return;
-    const res = await fetch('/api/voice/campaigns', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-      body: JSON.stringify({ name: campaignName.trim(), segment: 'qualified_leads', status: 'draft' }),
-    });
-    if (res.ok) {
-      setCampaignName('');
-      setStatusMsg('Campaign created.');
-      void loadAll();
     }
   };
 
@@ -217,32 +190,11 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {tab === 'campaigns' && (
-        <div>
-          <form onSubmit={handleCreateCampaign} style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-            <input
-              type="text"
-              placeholder="New outbound campaign name..."
-              value={campaignName}
-              onChange={(e) => setCampaignName(e.target.value)}
-              style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #cbd5e1', flex: 1, maxWidth: 360 }}
-            />
-            <button type="submit" style={{ padding: '8px 16px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
-              Create Campaign
-            </button>
-          </form>
-          <div style={{ display: 'grid', gap: 10 }}>
-            {campaigns.map((camp) => (
-              <div key={camp.id} style={{ padding: 14, border: '1px solid #e2e8f0', borderRadius: 8, background: '#fff', display: 'flex', justifyContent: 'space-between' }}>
-                <div>
-                  <strong>{camp.name}</strong> ({camp.segment})
-                </div>
-                <div>
-                  Status: {camp.status} | Completed: {camp.completedCount} | Qualified: {camp.qualifiedCount}
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
+        <VoiceCampaignsTab
+          campaigns={campaigns}
+          onRefresh={() => void loadAll()}
+          onStatusMessage={(msg) => setStatusMsg(msg)}
+        />
       )}
 
       {selectedCall && (

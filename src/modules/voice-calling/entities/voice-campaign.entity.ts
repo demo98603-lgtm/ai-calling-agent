@@ -14,7 +14,25 @@ export class VoiceCampaign {
   segment!: string;
 
   @Column({ type: 'varchar', length: 30, default: 'draft' })
-  status!: 'draft' | 'scheduled' | 'running' | 'paused' | 'completed';
+  status!: 'draft' | 'scheduled' | 'running' | 'paused' | 'completed' | 'cancelled' | 'failed';
+
+  @Column({ type: 'text', nullable: true })
+  description?: string | null;
+
+  @Column({ type: 'varchar', length: 80, default: 'Lead Qualification' })
+  objective!: string;
+
+  @Column({ type: 'varchar', length: 40, default: 'One-Time Campaign' })
+  campaignType!: string;
+
+  @Column({ type: 'int', default: 0 })
+  failedCount!: number;
+
+  @Column({ type: jsonColumnType(), nullable: true })
+  scriptConfig?: Record<string, unknown> | null;
+
+  @Column({ type: jsonColumnType(), nullable: true })
+  activityLog?: Array<{ action: string; at: string; details?: string }> | null;
 
   @Column({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
   scheduleAt?: Date | null;

@@ -239,9 +239,39 @@ export class VoiceCallingController {
     return this.voiceService.listCampaigns();
   }
 
+  @Get('campaigns/:id')
+  async getCampaignDetails(@Param('id') id: string) {
+    return this.voiceService.getCampaignDetails(id);
+  }
+
   @Post('campaigns')
   async createCampaign(@Body() body: Partial<VoiceCampaign>) {
     return this.voiceService.createCampaign(body);
+  }
+
+  @Post('campaigns/:id/launch')
+  async launchCampaign(@Param('id') id: string) {
+    return this.voiceService.launchCampaign(id);
+  }
+
+  @Post('campaigns/:id/pause')
+  async pauseCampaign(@Param('id') id: string) {
+    return this.voiceService.updateCampaignStatus(id, 'paused', 'Campaign Paused');
+  }
+
+  @Post('campaigns/:id/resume')
+  async resumeCampaign(@Param('id') id: string) {
+    return this.voiceService.updateCampaignStatus(id, 'running', 'Campaign Resumed');
+  }
+
+  @Post('campaigns/:id/cancel')
+  async cancelCampaign(@Param('id') id: string) {
+    return this.voiceService.updateCampaignStatus(id, 'cancelled', 'Campaign Cancelled');
+  }
+
+  @Post('campaigns/:id/delete')
+  async deleteCampaign(@Param('id') id: string) {
+    return this.voiceService.deleteCampaign(id);
   }
 
   @Public()

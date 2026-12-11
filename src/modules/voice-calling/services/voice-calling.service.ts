@@ -662,7 +662,76 @@ export class VoiceCallingService {
   }
 
   async createCampaign(data: Partial<VoiceCampaign>) {
-    const campaign = this.campaignRepo.create(data);
+    const campaign = this.campaignRepo.create({
+      ...data,
+      activityLog: [{ action: 'Campaign Created', at: new Date().toISOString() }],
+    });
+    return this.campaignRepo.save(campaign);
+  }
+
+  async getCampaignDetails(id: string) {
+    const campaign = await this.campaignRepo.findOne({ where: { id } });
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    const calls = await this.callRepo.find({
+      where: { campaignId: id },
+      order: { createdAt: 'DESC' },
+      take: 200,
+    });
+    return { campaign, calls };
+  }
+
+  async deleteCampaign(id: string) {
+    const campaign = await this.campaignRepo.findOne({ where: { id } });
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    if (campaign.status === 'running') {
+      throw new BadRequestException('Cannot delete a running campaign. Pause or cancel it first.');
+    }
+    await this.campaignRepo.delete({ id });
+    return { ok: true };
+  }
+
+  async launchCampaign(id: string) {
+    const campaign = await this.campaignRepo.findOne({ where: { id } });
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    if (campaign.status === 'cancelled' || campaign.status === 'completed') {
+      throw new BadRequestException(`Cannot launch a ${campaign.status} campaign.`);
+    }
+    const log = Array.isArray(campaign.activityLog) ? [...campaign.activityLog] : [];
+    log.push({ action: 'Campaign Launched', at: new Date().toISOString() });
+    campaign.status = 'running';
+    campaign.activityLog = log;
+    await this.campaignRepo.save(campaign);
+
+    // Initiate outbound calls for target contacts (respecting opt-out & working hours)
+    const optOut = new Set(campaign.optOutContactIds || []);
+    const targets = (campaign.targetContactIds || []).filter((cid) => !optOut.has(cid));
+    let initiated = 0;
+    for (const contactId of targets.slice(0, 25)) {
+      try {
+        const contact = await this.contactsService.findById(contactId);
+        const dialPhone = contact?.phoneE164 || contact?.whatsappNumber;
+        if (dialPhone) {
+          await this.initiateOutboundCall({
+            phoneNumber: dialPhone,
+            crmContactId: contact.id,
+            campaignId: campaign.id,
+          });
+          initiated++;
+        }
+      } catch (err) {
+        this.logger.warn(`Campaign ${id} call skipped for ${contactId}: ${(err as Error).message}`);
+      }
+    }
+    return { ok: true, campaign, initiated };
+  }
+
+  async updateCampaignStatus(id: string, status: VoiceCampaign['status'], actionLabel: string) {
+    const campaign = await this.campaignRepo.findOne({ where: { id } });
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    const log = Array.isArray(campaign.activityLog) ? [...campaign.activityLog] : [];
+    log.push({ action: actionLabel, at: new Date().toISOString() });
+    campaign.status = status;
+    campaign.activityLog = log;
     return this.campaignRepo.save(campaign);
   }
 

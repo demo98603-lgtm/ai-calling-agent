@@ -196,7 +196,7 @@ export function TravelPackages() {
             <button
               className="btn btn-secondary"
               onClick={() => {
-                const sample = 'packageCode,name,destination,country,category,duration,days,nights,startingPrice,pricePerPerson,hotelCategory,description\nDXB-001,Dubai Splendor 5D/4N,Dubai,UAE,International Packages,4 Nights / 5 Days,5,4,45000,45000,4 Star,Burj Khalifa & Desert Safari';
+                const sample = 'packageCode,name,destination,country,category,duration,days,nights,startingPrice,pricePerPerson,hotelCategory,meals,description,inclusions,exclusions,itinerary\nDXB-001,Dubai Splendor 5D/4N,Dubai,UAE,International Packages,4 Nights / 5 Days,5,4,45000,45000,4 Star,Breakfast & Dinner,Burj Khalifa & Desert Safari,Hotel stay|Airport transfers|Sightseeing,Airfare|Personal expenses,Day 1: Arrival & Marina Cruise|Day 2: Dubai City Tour & Burj Khalifa|Day 3: Desert Safari|Day 4: Abu Dhabi Tour|Day 5: Departure';
                 const blob = new Blob([sample], { type: 'text/csv' });
                 const a = document.createElement('a');
                 a.href = URL.createObjectURL(blob);

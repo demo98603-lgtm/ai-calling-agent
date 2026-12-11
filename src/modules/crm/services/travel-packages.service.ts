@@ -443,6 +443,10 @@ export class TravelPackagesService {
       const startingPrice = Number(get('startingprice') || get('price')) || 0;
       const pricePerPerson = Number(get('priceperperson') || get('price') || startingPrice) || 0;
 
+      const inclusionsRaw = get('inclusions');
+      const exclusionsRaw = get('exclusions');
+      const itineraryRaw = get('itinerary');
+
       const pkg = this.pkgRepo.create({
         packageCode,
         name,
@@ -455,7 +459,13 @@ export class TravelPackagesService {
         startingPrice,
         pricePerPerson,
         hotelCategory: get('hotelcategory') || null,
+        meals: get('meals') || null,
         description: get('description') || null,
+        inclusions: inclusionsRaw ? inclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+        exclusions: exclusionsRaw ? exclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+        itinerary: itineraryRaw
+          ? itineraryRaw.split('|').map((s, i) => ({ day: i + 1, title: s.trim(), description: s.trim() }))
+          : [],
         isActive: true,
       });
       await this.pkgRepo.save(pkg);

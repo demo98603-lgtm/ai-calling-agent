@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Headers, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
+import { Body, Controller, Get, Headers, Param, Post, Put, Query, Res, UnauthorizedException } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiTags } from '@nestjs/swagger';
 import { VoiceCallingService } from './services/voice-calling.service';
 import type { VoiceProvider } from './entities/voice-call.entity';
@@ -111,11 +112,41 @@ export class VoiceCallingController {
     @Param('provider') providerName: VoiceProvider,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Body() body: Record<string, unknown>,
+    @Res({ passthrough: true }) res: Response,
   ) {
     const rawBody = JSON.stringify(body);
     const provider = this.voiceService.getProvider(providerName);
     if (!provider.verifyWebhookSignature(headers, rawBody)) {
       throw new UnauthorizedException('Invalid webhook signature');
+    }
+
+    if (providerName === 'twilio') {
+      const settings = await this.voiceService.getOrCreateSettings();
+      const speech = String(body.SpeechResult || '').trim();
+      const callSid = String(body.CallSid || '');
+      let replyText = settings.greetingMessage;
+
+      if (speech && callSid) {
+        const fromPhone = String(body.From || body.To || '');
+        const call = await this.voiceService.handleInboundCall({
+          provider: 'twilio',
+          providerCallId: callSid,
+          fromPhone,
+        });
+        const result = await this.voiceService.processCustomerUtterance(call.id, speech);
+        replyText = result.turn.replyText;
+      }
+
+      const safeText = replyText.replace(/[<>&'"]/g, ' ');
+      const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
+      res.setHeader('Content-Type', 'text/xml');
+      return `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="en-IN">
+    <Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>
+  </Gather>
+  <Say voice="Polly.Kajal-Neural" language="en-IN">Thank you for calling Jainam Tours and Travellers. Goodbye!</Say>
+</Response>`;
     }
 
     const eventId = String(body.event_id || body.CallSid || body.RequestUUID || `${providerName}-${Date.now()}`);

@@ -374,4 +374,94 @@ export class TravelPackagesService {
       totalPages: Math.max(1, Math.ceil(total / safeLimit)),
     };
   }
+
+  async importFromCsv(csvText: string): Promise<{ imported: number; skipped: number; errors: string[] }> {
+    const lines = csvText
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean);
+    if (lines.length < 2) {
+      return { imported: 0, skipped: 0, errors: ['CSV must have a header row and at least one data row'] };
+    }
+
+    const parseRow = (line: string): string[] => {
+      const out: string[] = [];
+      let cur = '';
+      let inQuotes = false;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') {
+          if (inQuotes && line[i + 1] === '"') {
+            cur += '"';
+            i++;
+          } else {
+            inQuotes = !inQuotes;
+          }
+        } else if (ch === ',' && !inQuotes) {
+          out.push(cur.trim());
+          cur = '';
+        } else {
+          cur += ch;
+        }
+      }
+      out.push(cur.trim());
+      return out;
+    };
+
+    const headers = parseRow(lines[0]).map(h => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+    let imported = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    for (let idx = 1; idx < lines.length; idx++) {
+      const cols = parseRow(lines[idx]);
+      const get = (key: string) => {
+        const i = headers.indexOf(key.toLowerCase());
+        return i >= 0 ? cols[i] || '' : '';
+      };
+
+      const name = get('name') || get('packagename');
+      const destination = get('destination');
+      if (!name || !destination) {
+        skipped++;
+        errors.push(`Row ${idx + 1}: missing name or destination`);
+        continue;
+      }
+
+      const packageCode =
+        get('packagecode') ||
+        `PKG-${destination.slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-4)}-${idx}`;
+
+      const existing = await this.pkgRepo.findOne({ where: { packageCode, deletedAt: IsNull() } });
+      if (existing) {
+        skipped++;
+        continue;
+      }
+
+      const days = Math.max(1, Number(get('days')) || 3);
+      const nights = Math.max(0, Number(get('nights')) || days - 1);
+      const startingPrice = Number(get('startingprice') || get('price')) || 0;
+      const pricePerPerson = Number(get('priceperperson') || get('price') || startingPrice) || 0;
+
+      const pkg = this.pkgRepo.create({
+        packageCode,
+        name,
+        destination,
+        country: get('country') || null,
+        category: get('category') || 'Domestic Packages',
+        duration: get('duration') || `${nights} Nights / ${days} Days`,
+        days,
+        nights,
+        startingPrice,
+        pricePerPerson,
+        hotelCategory: get('hotelcategory') || null,
+        description: get('description') || null,
+        isActive: true,
+      });
+      await this.pkgRepo.save(pkg);
+      imported++;
+    }
+
+    return { imported, skipped, errors };
+  }
 }

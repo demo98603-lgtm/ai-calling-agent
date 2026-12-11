@@ -192,17 +192,58 @@ export function TravelPackages() {
         title="Travel Packages"
         subtitle="Central database of travel packages used dynamically by the Sales Team and Gemini AI"
         actions={
-          <button
-            className="btn btn-primary"
-            onClick={() => {
-              setEditing(null);
-              setForm(defaultForm());
-              setModalTab('basic');
-              setShowModal(true);
-            }}
-          >
-            <Plus size={15} /> Create Package
-          </button>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+            <button
+              className="btn btn-secondary"
+              onClick={() => {
+                const sample = 'packageCode,name,destination,country,category,duration,days,nights,startingPrice,pricePerPerson,hotelCategory,description\nDXB-001,Dubai Splendor 5D/4N,Dubai,UAE,International Packages,4 Nights / 5 Days,5,4,45000,45000,4 Star,Burj Khalifa & Desert Safari';
+                const blob = new Blob([sample], { type: 'text/csv' });
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = 'jainam-packages-sample.csv';
+                a.click();
+              }}
+            >
+              Sample CSV
+            </button>
+            <label className="btn btn-secondary" style={{ cursor: 'pointer', margin: 0 }}>
+              Import CSV
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                style={{ display: 'none' }}
+                onChange={async e => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const csv = await file.text();
+                  const res = await fetch('/api/crm/packages/import-csv', {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+                    body: JSON.stringify({ csv }),
+                  });
+                  if (res.ok) {
+                    const data = await res.json();
+                    alert(`Imported: ${data.imported}, Skipped: ${data.skipped}`);
+                    window.location.reload();
+                  } else {
+                    alert('CSV import failed');
+                  }
+                }}
+              />
+            </label>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setEditing(null);
+                setForm(defaultForm());
+                setModalTab('basic');
+                setShowModal(true);
+              }}
+            >
+              <Plus size={15} /> Create Package
+            </button>
+          </div>
         }
       />
 

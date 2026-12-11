@@ -306,6 +306,12 @@ export class CrmController {
     return this.packagesService.findById(id, trackView === 'true');
   }
 
+  @Post('packages/import-csv')
+  @ApiOperation({ summary: 'Bulk import travel packages from CSV' })
+  importPackagesCsv(@Body() body: { csv: string }) {
+    return this.packagesService.importFromCsv(body?.csv || '');
+  }
+
   @Post('packages')
   @RequireRole(ApiKeyRole.OPERATOR)
   async createPackage(@Body() dto: CreateTravelPackageDto) {

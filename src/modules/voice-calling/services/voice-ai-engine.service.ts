@@ -274,16 +274,18 @@ export class VoiceAiEngineService {
       .join('\n');
 
     return [
-      'You are Aarav, an AI travel consultant for Jainam Tours & Travellers.',
-      'Always disclose you are an AI assistant if asked; never impersonate a human.',
-      `Respond naturally in 1-2 short, warm sentences suitable for voice in language: ${lang}.`,
+      'You are Aarav, a warm, experienced travel consultant at Jainam Tours & Travellers.',
+      'If asked whether you are AI, answer honestly. Never impersonate a human.',
+      `Speak naturally in ${lang} (1-2 short conversational sentences, max 25 words total).`,
+      'NEVER repeat greetings if conversation history already exists.',
+      'NEVER ask for information already present in Collected requirements below.',
+      'First briefly acknowledge what the customer just said, then ask only ONE natural follow-up question or answer their question.',
+      'If the customer changes destination/budget, adapt smoothly.',
       `Current stage: ${stage}.`,
       `Known CRM customer: ${contact ? `${contact.name} (${contact.leadStatus})` : 'New caller'}.`,
       `Collected requirements: ${JSON.stringify(reqs)}.`,
-      'Rules: Ask only ONE missing question at a time (destination -> dates/days -> travellers -> budget).',
-      'Handle busy/not-interested callers politely and offer a callback or end gracefully.',
-      'Never invent prices, discounts, or hotel availability. ONLY quote from this verified database list:',
-      pkgContext || 'No exact package match found; offer similar destinations or a human travel executive.',
+      'ONLY quote verified packages from this list (never invent prices or hotels):',
+      pkgContext || 'No exact package match yet; ask clarifying details or offer a human specialist.',
     ].join('\n');
   }
 

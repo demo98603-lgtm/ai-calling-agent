@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Headers, Param, Post, Put, Query, Res, UnauthorizedException } from '@nestjs/common';
 import type { Response } from 'express';
+import * as crypto from 'crypto';
 import { ApiTags } from '@nestjs/swagger';
 import { Public } from '../auth/decorators/auth.decorators';
 import { VoiceCallingService } from './services/voice-calling.service';
@@ -10,7 +11,17 @@ import { VoiceCampaign } from './entities/voice-campaign.entity';
 @ApiTags('Voice Calling')
 @Controller('voice')
 export class VoiceCallingController {
+  private readonly ttsCache = new Map<string, Buffer>();
   constructor(private readonly voiceService: VoiceCallingService) {}
+
+  @Public()
+  @Get('tts/:id')
+  serveTtsAudio(@Param('id') id: string, @Res() res: Response) {
+    const buf = this.ttsCache.get(id);
+    if (!buf) return res.status(404).send('Not found');
+    this.ttsCache.delete(id);
+    return res.status(200).type('audio/mpeg').send(buf);
+  }
 
   @Get('health')
   async health() {
@@ -146,10 +157,32 @@ export class VoiceCallingController {
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
+      let speakTag = `<Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>`;
+
+      const elevenKey = process.env.ELEVENLABS_API_KEY;
+      if (elevenKey && process.env.PUBLIC_BASE_URL) {
+        try {
+          const voiceId = process.env.ELEVENLABS_VOICE_ID || 'pNInz6obpgDQGcFmaJgB';
+          const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
+            method: 'POST',
+            headers: { 'xi-api-key': elevenKey, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
+            body: JSON.stringify({ text: replyText, model_id: 'eleven_multilingual_v2' }),
+          });
+          if (ttsRes.ok) {
+            const audioBuf = Buffer.from(await ttsRes.arrayBuffer());
+            const audioId = crypto.randomUUID();
+            this.ttsCache.set(audioId, audioBuf);
+            speakTag = `<Play>${process.env.PUBLIC_BASE_URL}/api/voice/tts/${audioId}</Play>`;
+          }
+        } catch {
+          // Fallback to Polly.Kajal-Neural
+        }
+      }
+
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="${gatherLang}">
-    <Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>
+    ${speakTag}
   </Gather>
   <Say voice="Polly.Kajal-Neural" language="en-IN">Thank you for calling Jainam Tours and Travellers. Goodbye!</Say>
 </Response>`;

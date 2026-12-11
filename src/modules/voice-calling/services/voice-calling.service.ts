@@ -340,30 +340,160 @@ export class VoiceCallingService {
     return true;
   }
 
-  async getOverviewStats() {
-    const all = await this.callRepo.find();
-    const total = all.length;
-    const inbound = all.filter((c) => c.direction === 'inbound').length;
-    const outbound = all.filter((c) => c.direction === 'outbound').length;
-    const completed = all.filter((c) => c.status === 'completed').length;
-    const missed = all.filter((c) => c.status === 'missed' || c.status === 'no_answer').length;
-    const answered = all.filter((c) => Boolean(c.answeredAt)).length;
-    const avgDuration = total > 0 ? Math.round(all.reduce((s, c) => s + (c.durationSeconds || 0), 0) / total) : 0;
-    const qualifiedLeads = all.filter((c) => Boolean(c.crmContactId) && Object.keys(c.extractedRequirements || {}).length > 0).length;
-    const bookingsGenerated = all.filter((c) => Boolean(c.bookingId)).length;
-    const followUpRequired = all.filter((c) => c.status === 'transferred' || c.status === 'missed').length;
+  private resolveDateRange(range?: string, startDate?: string, endDate?: string): { start: Date; end: Date; prevStart: Date; prevEnd: Date } {
+    const now = new Date();
+    const end = endDate ? new Date(endDate) : new Date(now);
+    end.setHours(23, 59, 59, 999);
+    let start = new Date(now);
+    start.setHours(0, 0, 0, 0);
+
+    switch (range) {
+      case 'today':
+        break;
+      case 'yesterday':
+        start.setDate(start.getDate() - 1);
+        end.setTime(start.getTime());
+        end.setHours(23, 59, 59, 999);
+        break;
+      case '30d':
+        start.setDate(start.getDate() - 29);
+        break;
+      case 'this_month':
+        start = new Date(now.getFullYear(), now.getMonth(), 1);
+        break;
+      case 'last_month':
+        start = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+        end.setTime(new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999).getTime());
+        break;
+      case 'this_year':
+        start = new Date(now.getFullYear(), 0, 1);
+        break;
+      case 'custom':
+        if (startDate) start = new Date(startDate);
+        start.setHours(0, 0, 0, 0);
+        break;
+      case '7d':
+      default:
+        start.setDate(start.getDate() - 6);
+        break;
+    }
+
+    const spanMs = Math.max(86400000, end.getTime() - start.getTime());
+    const prevEnd = new Date(start.getTime() - 1);
+    const prevStart = new Date(prevEnd.getTime() - spanMs);
+    return { start, end, prevStart, prevEnd };
+  }
+
+  async getOverviewStats(filters?: { range?: string; startDate?: string; endDate?: string }) {
+    const { start, end, prevStart, prevEnd } = this.resolveDateRange(filters?.range, filters?.startDate, filters?.endDate);
+    const allCalls = await this.callRepo.find({ order: { startedAt: 'DESC' } });
+
+    const inRange = (c: VoiceCall, s: Date, e: Date) => {
+      const dt = c.startedAt || c.createdAt;
+      if (!dt) return false;
+      const t = new Date(dt).getTime();
+      return t >= s.getTime() && t <= e.getTime();
+    };
+
+    const calls = allCalls.filter((c) => inRange(c, start, end));
+    const prevCalls = allCalls.filter((c) => inRange(c, prevStart, prevEnd));
+
+    const total = calls.length;
+    const prevTotal = prevCalls.length;
+    const totalChangePct = prevTotal > 0 ? Math.round(((total - prevTotal) / prevTotal) * 100) : null;
+
+    const inbound = calls.filter((c) => c.direction === 'inbound').length;
+    const outbound = calls.filter((c) => c.direction === 'outbound').length;
+    const answered = calls.filter((c) => Boolean(c.answeredAt) || c.status === 'completed' || c.status === 'in_progress').length;
+    const missed = calls.filter((c) => c.status === 'missed' || c.status === 'no_answer').length;
+    const failed = calls.filter((c) => c.status === 'failed' || c.status === 'busy').length;
+    const completed = calls.filter((c) => c.status === 'completed').length;
+    const transferred = calls.filter((c) => c.status === 'transferred').length;
+
+    const eligibleDurations = calls.filter((c) => (c.durationSeconds || 0) > 0).map((c) => c.durationSeconds);
+    const avgDurationSeconds =
+      eligibleDurations.length > 0
+        ? Math.round(eligibleDurations.reduce((a, b) => a + b, 0) / eligibleDurations.length)
+        : 0;
+
+    const qualifiedLeads = calls.filter((c) => Boolean(c.crmContactId) && Object.keys(c.extractedRequirements || {}).length > 0).length;
+    const bookingsGenerated = calls.filter((c) => Boolean(c.bookingId)).length;
+    const followUpRequired = calls.filter((c) => c.status === 'transferred' || c.status === 'missed' || Boolean(c.followUpId)).length;
+    const conversionRate = qualifiedLeads > 0 ? Math.round((bookingsGenerated / qualifiedLeads) * 100) : 0;
+
+    // Daily activity series
+    const dayMap = new Map<string, { date: string; total: number; answered: number; failed: number }>();
+    for (const c of calls) {
+      const dt = new Date(c.startedAt || c.createdAt || Date.now());
+      const key = dt.toISOString().slice(0, 10);
+      const row = dayMap.get(key) || { date: key, total: 0, answered: 0, failed: 0 };
+      row.total += 1;
+      if (Boolean(c.answeredAt) || c.status === 'completed' || c.status === 'in_progress') row.answered += 1;
+      if (c.status === 'failed' || c.status === 'busy') row.failed += 1;
+      dayMap.set(key, row);
+    }
+    const dailyActivity = Array.from(dayMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    // Language distribution
+    const langCounts = { gu: 0, hi: 0, en: 0, other: 0 };
+    for (const c of calls) {
+      if (c.language === 'gu' || c.language === 'gu-en') langCounts.gu += 1;
+      else if (c.language === 'hi' || c.language === 'hi-en') langCounts.hi += 1;
+      else if (c.language === 'en') langCounts.en += 1;
+      else langCounts.other += 1;
+    }
+
+    // Duration buckets
+    const durationBuckets = { under1m: 0, m1to3: 0, m3to5: 0, m5to10: 0, above10m: 0 };
+    for (const d of eligibleDurations) {
+      if (d < 60) durationBuckets.under1m += 1;
+      else if (d < 180) durationBuckets.m1to3 += 1;
+      else if (d < 300) durationBuckets.m3to5 += 1;
+      else if (d < 600) durationBuckets.m5to10 += 1;
+      else durationBuckets.above10m += 1;
+    }
+
+    // Data-backed insights
+    const insights: string[] = [];
+    if (total > 0) {
+      if (totalChangePct !== null) {
+        insights.push(`Call volume ${totalChangePct >= 0 ? 'increased' : 'decreased'} by ${Math.abs(totalChangePct)}% compared with the previous period.`);
+      }
+      const topLang = Object.entries(langCounts).sort((a, b) => b[1] - a[1])[0];
+      if (topLang && topLang[1] > 0) {
+        const label = topLang[0] === 'gu' ? 'Gujarati' : topLang[0] === 'hi' ? 'Hindi' : topLang[0] === 'en' ? 'English' : 'Other';
+        insights.push(`${label} is the most frequently used language (${topLang[1]} calls).`);
+      }
+      if (followUpRequired > 0) {
+        insights.push(`${followUpRequired} call(s) require follow-up or human callback.`);
+      }
+    }
+
+    const recentContacts = await this.contactsService.list({ take: 6 }).catch(() => ({ items: [] }));
+    const upcomingFollowUps = await this.followUpsService.list({ take: 6 }).catch(() => ({ items: [] }));
 
     return {
       totalCalls: total,
+      totalChangePct,
       inboundCalls: inbound,
       outboundCalls: outbound,
       answeredCalls: answered,
       missedCalls: missed,
+      failedCalls: failed,
       completedCalls: completed,
-      avgDurationSeconds: avgDuration,
+      transferredCalls: transferred,
+      avgDurationSeconds,
       qualifiedLeads,
       bookingsGenerated,
       followUpRequired,
+      conversionRate,
+      dailyActivity,
+      languageDistribution: langCounts,
+      durationBuckets,
+      insights,
+      recentCalls: calls.slice(0, 10),
+      recentQualifiedLeads: recentContacts.items || [],
+      upcomingFollowUps: upcomingFollowUps.items || [],
     };
   }
 

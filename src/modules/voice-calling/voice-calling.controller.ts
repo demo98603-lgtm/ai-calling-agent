@@ -25,15 +25,26 @@ export class VoiceCallingController {
 
   @Get('health')
   async health() {
-    const bolna = await this.voiceService.getProvider('bolna').healthCheck();
     const twilio = await this.voiceService.getProvider('twilio').healthCheck();
-    const plivo = await this.voiceService.getProvider('plivo').healthCheck();
-    return { status: 'ok', providers: [bolna, twilio, plivo] };
+    const geminiOk = Boolean(process.env.GEMINI_API_KEY);
+    const sarvamOk = Boolean(process.env.SARVAM_API_KEY);
+    return {
+      status: 'ok',
+      providers: [
+        { ok: geminiOk, provider: 'gemini', details: geminiOk ? 'Connected' : 'Disconnected' },
+        { ok: sarvamOk, provider: 'sarvam', details: sarvamOk ? 'Connected' : 'Disconnected' },
+        { ...twilio, details: twilio.ok ? 'Connected' : 'Disconnected' },
+      ],
+    };
   }
 
   @Get('overview')
-  async getOverview() {
-    return this.voiceService.getOverviewStats();
+  async getOverview(
+    @Query('range') range?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+  ) {
+    return this.voiceService.getOverviewStats({ range, startDate, endDate });
   }
 
   @Get('calls')

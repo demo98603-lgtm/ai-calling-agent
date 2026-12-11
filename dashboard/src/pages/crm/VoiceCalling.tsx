@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { VoiceOverviewTab } from './VoiceOverviewTab';
 
 interface OverviewStats {
   totalCalls: number;
@@ -223,26 +224,11 @@ export const VoiceCalling: React.FC = () => {
         ))}
       </div>
 
-      {tab === 'overview' && overview && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 14 }}>
-          {[
-            ['Total Calls', overview.totalCalls],
-            ['Inbound Calls', overview.inboundCalls],
-            ['Outbound Calls', overview.outboundCalls],
-            ['Answered', overview.answeredCalls],
-            ['Missed', overview.missedCalls],
-            ['Completed', overview.completedCalls],
-            ['Avg Duration (s)', overview.avgDurationSeconds],
-            ['Qualified Leads', overview.qualifiedLeads],
-            ['Bookings', overview.bookingsGenerated],
-            ['Follow-ups', overview.followUpRequired],
-          ].map(([label, val]) => (
-            <div key={String(label)} style={{ padding: 16, borderRadius: 8, border: '1px solid #e2e8f0', background: '#fff' }}>
-              <div style={{ fontSize: 12, opacity: 0.7 }}>{label}</div>
-              <div style={{ fontSize: 24, fontWeight: 700, marginTop: 4 }}>{val}</div>
-            </div>
-          ))}
-        </div>
+      {tab === 'overview' && (
+        <VoiceOverviewTab
+          onOpenCallDetails={(id) => void openCallDetails(id)}
+          onNavigateTab={(nextTab) => setTab(nextTab)}
+        />
       )}
 
       {(tab === 'live' || tab === 'history') && (

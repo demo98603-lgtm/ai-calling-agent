@@ -1,6 +1,7 @@
 import { Body, Controller, Get, Headers, Param, Post, Put, Query, Res, UnauthorizedException } from '@nestjs/common';
 import type { Response } from 'express';
 import { ApiTags } from '@nestjs/swagger';
+import { Public } from '../auth/decorators/auth.decorators';
 import { VoiceCallingService } from './services/voice-calling.service';
 import type { VoiceProvider } from './entities/voice-call.entity';
 import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
@@ -107,6 +108,7 @@ export class VoiceCallingController {
     return this.voiceService.createCampaign(body);
   }
 
+  @Public()
   @Post('webhooks/:provider')
   async handleProviderWebhook(
     @Param('provider') providerName: VoiceProvider,

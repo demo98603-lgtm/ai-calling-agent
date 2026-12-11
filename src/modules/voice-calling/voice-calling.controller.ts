@@ -53,6 +53,10 @@ export class VoiceCallingController {
     @Query('direction') direction?: string,
     @Query('language') language?: string,
     @Query('liveOnly') liveOnly?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('durationFilter') durationFilter?: string,
+    @Query('includeStats') includeStats?: string,
     @Query('sortBy') sortBy?: string,
     @Query('sortOrder') sortOrder?: 'ASC' | 'DESC',
     @Query('search') search?: string,
@@ -64,12 +68,41 @@ export class VoiceCallingController {
       direction,
       language,
       liveOnly: liveOnly === 'true',
+      startDate,
+      endDate,
+      durationFilter,
+      includeStats: includeStats === 'true',
       sortBy,
       sortOrder,
       search,
       take: take ? Number(take) : 50,
       skip: skip ? Number(skip) : 0,
     });
+  }
+
+  @Get('calls/export')
+  async exportCalls(
+    @Res() res: Response,
+    @Query('status') status?: string,
+    @Query('direction') direction?: string,
+    @Query('language') language?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('durationFilter') durationFilter?: string,
+    @Query('search') search?: string,
+  ) {
+    const csv = await this.voiceService.exportCallsCsv({
+      status,
+      direction,
+      language,
+      startDate,
+      endDate,
+      durationFilter,
+      search,
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="call-history-${new Date().toISOString().slice(0, 10)}.csv"`);
+    return res.status(200).send(csv);
   }
 
   @Get('calls/:id')

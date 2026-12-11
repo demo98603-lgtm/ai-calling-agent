@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { VoiceOverviewTab } from './VoiceOverviewTab';
 import { VoiceLiveCallsTab } from './VoiceLiveCallsTab';
+import { VoiceHistoryTab } from './VoiceHistoryTab';
 import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
 
 interface VoiceCallItem {
@@ -54,9 +55,6 @@ export const VoiceCalling: React.FC = () => {
   const [selectedCall, setSelectedCall] = useState<CallDetailsPayload | null>(null);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [directionFilter, setDirectionFilter] = useState('all');
   const [outboundPhone, setOutboundPhone] = useState('');
   const [campaignName, setCampaignName] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
@@ -64,7 +62,7 @@ export const VoiceCalling: React.FC = () => {
   const loadAll = async () => {
     try {
       const [callsRes, setRes, campRes] = await Promise.all([
-        fetch(`/api/voice/calls?status=${statusFilter}&direction=${directionFilter}&search=${encodeURIComponent(search)}`),
+        fetch('/api/voice/calls?take=50'),
         fetch('/api/voice/settings'),
         fetch('/api/voice/campaigns'),
       ]);
@@ -81,7 +79,7 @@ export const VoiceCalling: React.FC = () => {
 
   useEffect(() => {
     void loadAll();
-  }, [statusFilter, directionFilter]);
+  }, []);
 
   useEffect(() => {
     if (!selectedCall) return;
@@ -216,63 +214,10 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {tab === 'history' && (
-        <div>
-          <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
-              <input
-                type="text"
-                placeholder="Search name or phone..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                onKeyDown={(e) => e.key === 'Enter' && void loadAll()}
-                style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #cbd5e1', flex: 1 }}
-              />
-              <select value={directionFilter} onChange={(e) => setDirectionFilter(e.target.value)} style={{ padding: 8, borderRadius: 6 }}>
-                <option value="all">All Directions</option>
-                <option value="inbound">Inbound</option>
-                <option value="outbound">Outbound</option>
-              </select>
-              <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} style={{ padding: 8, borderRadius: 6 }}>
-                <option value="all">All Statuses</option>
-                <option value="completed">Completed</option>
-                <option value="in_progress">In Progress</option>
-                <option value="transferred">Transferred</option>
-                <option value="missed">Missed</option>
-              </select>
-            </div>
-
-          <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff', border: '1px solid #e2e8f0' }}>
-            <thead>
-              <tr style={{ background: '#f8fafc', textAlign: 'left' }}>
-                <th style={{ padding: 10 }}>Customer</th>
-                <th style={{ padding: 10 }}>Phone</th>
-                <th style={{ padding: 10 }}>Direction</th>
-                <th style={{ padding: 10 }}>Language</th>
-                <th style={{ padding: 10 }}>Stage</th>
-                <th style={{ padding: 10 }}>Status</th>
-                <th style={{ padding: 10 }}>Duration</th>
-                <th style={{ padding: 10 }}>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(calls).map((c) => (
-                <tr key={c.id} style={{ borderTop: '1px solid #e2e8f0' }}>
-                  <td style={{ padding: 10 }}>{c.customerName || 'Unknown Caller'}</td>
-                  <td style={{ padding: 10 }}>{c.phoneNumber}</td>
-                  <td style={{ padding: 10 }}>{c.direction}</td>
-                  <td style={{ padding: 10 }}>{c.language}</td>
-                  <td style={{ padding: 10 }}>{c.conversationStage}</td>
-                  <td style={{ padding: 10 }}>{c.status}</td>
-                  <td style={{ padding: 10 }}>{c.durationSeconds}s</td>
-                  <td style={{ padding: 10 }}>
-                    <button onClick={() => void openCallDetails(c.id)} style={{ padding: '4px 10px', cursor: 'pointer' }}>
-                      Details
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <VoiceHistoryTab
+          agentName={settings?.agentName}
+          onOpenCallDetails={(id) => void openCallDetails(id)}
+        />
       )}
 
       {tab === 'settings' && settings && (

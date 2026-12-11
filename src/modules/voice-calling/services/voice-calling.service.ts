@@ -502,6 +502,10 @@ export class VoiceCallingService {
     direction?: string;
     language?: string;
     liveOnly?: boolean;
+    startDate?: string;
+    endDate?: string;
+    durationFilter?: string;
+    includeStats?: boolean;
     sortBy?: string;
     sortOrder?: 'ASC' | 'DESC';
     search?: string;
@@ -522,15 +526,93 @@ export class VoiceCallingService {
     if (filters.language && filters.language !== 'all') {
       qb.andWhere('c.language = :language', { language: filters.language });
     }
+    if (filters.startDate) {
+      qb.andWhere('c.createdAt >= :startDate', { startDate: new Date(filters.startDate) });
+    }
+    if (filters.endDate) {
+      const end = new Date(filters.endDate);
+      end.setHours(23, 59, 59, 999);
+      qb.andWhere('c.createdAt <= :endDate', { endDate: end });
+    }
+    if (filters.durationFilter === 'short') {
+      qb.andWhere('c.durationSeconds > 0 AND c.durationSeconds < 60');
+    } else if (filters.durationFilter === 'medium') {
+      qb.andWhere('c.durationSeconds >= 60 AND c.durationSeconds <= 180');
+    } else if (filters.durationFilter === 'long') {
+      qb.andWhere('c.durationSeconds > 180');
+    }
     if (filters.search?.trim()) {
       const s = `%${filters.search.trim().toLowerCase()}%`;
       qb.andWhere('(LOWER(c.phoneNumber) LIKE :s OR LOWER(c.customerName) LIKE :s)', { s });
     }
+
+    let stats: {
+      totalCalls: number;
+      answeredCalls: number;
+      missedCalls: number;
+      failedCalls: number;
+      avgDurationSeconds: number;
+    } | undefined;
+
+    if (filters.includeStats) {
+      const allMatching = await qb.clone().getMany();
+      const answeredSet = new Set(['answered', 'in_progress', 'completed', 'transferred']);
+      const missedSet = new Set(['missed', 'no_answer', 'busy']);
+      let answeredCalls = 0;
+      let missedCalls = 0;
+      let failedCalls = 0;
+      let durSum = 0;
+      let durCount = 0;
+      for (const c of allMatching) {
+        if (answeredSet.has(c.status)) answeredCalls++;
+        else if (missedSet.has(c.status)) missedCalls++;
+        else if (c.status === 'failed') failedCalls++;
+        if (answeredSet.has(c.status) && c.durationSeconds > 0) {
+          durSum += c.durationSeconds;
+          durCount++;
+        }
+      }
+      stats = {
+        totalCalls: allMatching.length,
+        answeredCalls,
+        missedCalls,
+        failedCalls,
+        avgDurationSeconds: durCount > 0 ? Math.round(durSum / durCount) : 0,
+      };
+    }
+
     const sortCol = filters.sortBy === 'durationSeconds' ? 'c.durationSeconds' : 'c.createdAt';
     const sortDir = filters.sortOrder === 'ASC' ? 'ASC' : 'DESC';
     qb.orderBy(sortCol, sortDir).take(filters.take || 50).skip(filters.skip || 0);
     const [items, total] = await qb.getManyAndCount();
-    return { items, total };
+    return { items, total, ...(stats ? { stats } : {}) };
+  }
+
+  async exportCallsCsv(filters: {
+    status?: string;
+    direction?: string;
+    language?: string;
+    startDate?: string;
+    endDate?: string;
+    durationFilter?: string;
+    search?: string;
+  }): Promise<string> {
+    const { items } = await this.listCalls({ ...filters, take: 2000, skip: 0 });
+    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const header = ['Call ID', 'Customer Name', 'Phone Number', 'Direction', 'Status', 'Language', 'Duration (s)', 'Stage', 'Outcome', 'Date'];
+    const rows = items.map((c) => [
+      esc(c.id),
+      esc(c.customerName || 'Unknown Caller'),
+      esc(c.phoneNumber),
+      esc(c.direction),
+      esc(c.status),
+      esc(c.language),
+      esc(c.durationSeconds || 0),
+      esc(c.conversationStage),
+      esc(c.outcome || ''),
+      esc(c.createdAt ? new Date(c.createdAt).toISOString() : ''),
+    ].join(','));
+    return [header.join(','), ...rows].join('\n');
   }
 
   async getCallDetails(callId: string) {

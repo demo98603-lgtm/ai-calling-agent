@@ -112,7 +112,7 @@ export class VoiceCallingController {
     @Param('provider') providerName: VoiceProvider,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Body() body: Record<string, unknown>,
-    @Res({ passthrough: true }) res: Response,
+    @Res() res: Response,
   ) {
     const rawBody = JSON.stringify(body);
     const provider = this.voiceService.getProvider(providerName);
@@ -139,14 +139,14 @@ export class VoiceCallingController {
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
-      res.setHeader('Content-Type', 'text/xml');
-      return `<?xml version="1.0" encoding="UTF-8"?>
+      const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="en-IN">
     <Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>
   </Gather>
   <Say voice="Polly.Kajal-Neural" language="en-IN">Thank you for calling Jainam Tours and Travellers. Goodbye!</Say>
 </Response>`;
+      return res.status(200).type('text/xml').send(twiml);
     }
 
     const eventId = String(body.event_id || body.CallSid || body.RequestUUID || `${providerName}-${Date.now()}`);

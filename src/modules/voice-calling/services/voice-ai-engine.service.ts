@@ -294,22 +294,48 @@ export class VoiceAiEngineService {
     packages: TravelPackage[],
     offerWhatsApp: boolean,
   ): string {
-    if (offerWhatsApp && packages.length > 0) {
-      return `I can send the ${packages[0].name} details and itinerary to your WhatsApp right now. Shall I go ahead and share it?`;
+    const isGu = lang === 'gu' || lang === 'gu-en';
+    const isHi = lang === 'hi' || lang === 'hi-en';
+
+    if (!reqs.destination) {
+      if (isGu) return 'Namaste! Jainam Tours & Travellers ma tamaru swagat chhe. Tamne kya destination par jawanu plan chhe?';
+      if (isHi) return 'Namaste! Jainam Tours & Travellers mein aapka swagat hai. Aap kis destination par jaana chahte hain?';
+      return 'Thank you for calling Jainam Tours & Travellers. Which destination are you planning to visit?';
     }
-    if (packages.length > 0 && reqs.destination) {
+
+    if (!reqs.days) {
+      if (isGu) return `Bahuj saras, ${reqs.destination}! Tamne ketla divas ni trip plan karvi chhe?`;
+      if (isHi) return `Bahut badhiya, ${reqs.destination}! Aap kitne din ki trip plan kar rahe hain?`;
+      return `Great choice, ${reqs.destination}! How many days are you planning for your trip?`;
+    }
+
+    if (!reqs.adults) {
+      if (isGu) return 'Tamari sathe ketla loko (adults ane children) travel karwana chhe?';
+      if (isHi) return 'Aapke saath kitne log travel karne wale hain?';
+      return 'How many travellers will be joining the trip?';
+    }
+
+    if (!reqs.budget) {
+      if (isGu) return 'Tamaru per person budget ketlu rakhwu chhe?';
+      if (isHi) return 'Aapka per person budget lagbhag kitna hai?';
+      return 'What is your approximate budget per person?';
+    }
+
+    if (offerWhatsApp && packages.length > 0) {
+      const p = packages[0];
+      if (isGu) return `Perfect! Hu ${p.name} package ni full details tamara WhatsApp par mokli rahyo chhu ane tamari booking inquiry confirm kari chhe.`;
+      if (isHi) return `Perfect! Main ${p.name} package ki poori details aapke WhatsApp par bhej raha hoon aur aapki booking inquiry confirm kar di hai.`;
+      return `Perfect! I am sending the full details of ${p.name} to your WhatsApp right now and have noted your booking inquiry.`;
+    }
+
+    if (packages.length > 0) {
       const p = packages[0];
       const highlights = Array.isArray(p.itinerary) && p.itinerary.length > 0
         ? p.itinerary.slice(0, 2).map((d: { title?: string }) => d.title).filter(Boolean).join(', ')
         : p.description?.slice(0, 90) || '';
-      return `For ${p.destination}, we have our popular ${p.name} package for ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. It includes ${p.hotelCategory || 'comfortable'} hotel stay${p.meals ? ` with ${p.meals}` : ''}${highlights ? `, covering ${highlights}` : ''}. Would you like me to share the full day-by-day itinerary on your WhatsApp?`;
+      return `For ${p.destination}, we have our popular ${p.name} package for ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. It includes ${p.hotelCategory || 'comfortable'} hotel stay${p.meals ? ` with ${p.meals}` : ''}${highlights ? `, covering ${highlights}` : ''}. Would you like me to confirm this package and share the full itinerary on your WhatsApp?`;
     }
-    if (lang === 'gu' || lang === 'gu-en') {
-      return 'Namaste! Jainam Tours & Travellers ma tamaru swagat chhe. Tamne kya destination ni trip plan karvi chhe?';
-    }
-    if (lang === 'hi' || lang === 'hi-en') {
-      return 'Namaste! Jainam Tours & Travellers mein aapka swagat hai. Aap kis destination ke liye travel package dekh rahe hain?';
-    }
-    return 'Thank you for calling Jainam Tours & Travellers. Which destination and travel dates are you looking for?';
+
+    return `I have noted your requirements for ${reqs.destination}. Let me connect you with our travel specialist for a custom quote.`;
   }
 }

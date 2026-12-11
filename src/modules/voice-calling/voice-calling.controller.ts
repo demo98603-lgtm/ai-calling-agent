@@ -160,7 +160,8 @@ export class VoiceCallingController {
       let speakTag = `<Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>`;
 
       const elevenKey = process.env.ELEVENLABS_API_KEY;
-      if (elevenKey && process.env.PUBLIC_BASE_URL) {
+      const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+      if (elevenKey && baseUrl) {
         try {
           const voiceId = process.env.ELEVENLABS_VOICE_ID || 'pNInz6obpgDQGcFmaJgB';
           const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
@@ -172,10 +173,12 @@ export class VoiceCallingController {
             const audioBuf = Buffer.from(await ttsRes.arrayBuffer());
             const audioId = crypto.randomUUID();
             this.ttsCache.set(audioId, audioBuf);
-            speakTag = `<Play>${process.env.PUBLIC_BASE_URL}/api/voice/tts/${audioId}</Play>`;
+            speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
+          } else {
+            console.error('[ElevenLabs TTS] failed:', ttsRes.status, await ttsRes.text());
           }
-        } catch {
-          // Fallback to Polly.Kajal-Neural
+        } catch (err) {
+          console.error('[ElevenLabs TTS] error:', err);
         }
       }
 

@@ -53,7 +53,7 @@ export class VoiceCallingService {
   async getOrCreateSettings(): Promise<VoiceAgentSettings> {
     let settings = await this.settingsRepo.findOne({ where: {} });
     if (!settings) {
-      settings = this.settingsRepo.create({});
+      settings = this.settingsRepo.create({ updatedAt: new Date() });
       settings = await this.settingsRepo.save(settings);
     }
     return settings;

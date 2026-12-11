@@ -68,6 +68,6 @@ export class VoiceAgentSettings {
   @Column({ type: 'boolean', default: true })
   isActive!: boolean;
 
-  @UpdateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  updatedAt!: Date;
+  @UpdateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  updatedAt?: Date | null;
 }

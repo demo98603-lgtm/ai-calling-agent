@@ -1,0 +1,517 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Bot,
+  ExternalLink,
+  MessageSquare,
+  PhoneForwarded,
+  PhoneOff,
+  RefreshCw,
+  User,
+  X,
+} from 'lucide-react';
+
+export interface CallDetailsPayload {
+  call: {
+    id: string;
+    providerCallId?: string | null;
+    provider: string;
+    direction: 'inbound' | 'outbound';
+    status: string;
+    phoneNumber: string;
+    customerName?: string | null;
+    crmContactId?: string | null;
+    assignedEmployeeId?: string | null;
+    language: string;
+    conversationStage: string;
+    durationSeconds: number;
+    summary?: string | null;
+    outcome?: string | null;
+    recordingUrl?: string | null;
+    whatsappShared?: boolean;
+    extractedRequirements?: Record<string, unknown>;
+    recommendedPackageIds?: string[];
+    startedAt?: string | null;
+    answeredAt?: string | null;
+    endedAt?: string | null;
+    createdAt: string;
+  };
+  transcripts: Array<{
+    id: string;
+    speaker: string;
+    text: string;
+    language: string;
+    stage?: string;
+    createdAt: string;
+  }>;
+  crmContact?: {
+    id: string;
+    name?: string | null;
+    leadStatus?: string | null;
+    source?: string | null;
+    assignedEmployeeId?: string | null;
+  } | null;
+  agentName?: string;
+  providerStatus?: {
+    gemini: boolean;
+    sarvam: boolean;
+    twilio: boolean;
+  };
+}
+
+interface VoiceCallDetailsModalProps {
+  data: CallDetailsPayload;
+  onClose: () => void;
+  onRefresh: () => void;
+  onActionComplete: (msg: string) => void;
+}
+
+const STAGES = [
+  'greeting',
+  'requirements',
+  'destination',
+  'dates',
+  'travellers',
+  'budget',
+  'recommendation',
+  'follow_up',
+  'completed',
+];
+
+const formatDateTime = (iso?: string | null): string => {
+  if (!iso) return 'N/A';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'N/A';
+  return d.toLocaleString();
+};
+
+const valOrNotProvided = (val: unknown): string => {
+  if (val === null || val === undefined || val === '') return 'Not Provided';
+  return String(val);
+};
+
+export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
+  data,
+  onClose,
+  onRefresh,
+  onActionComplete,
+}) => {
+  const { call, transcripts, crmContact, agentName, providerStatus } = data;
+  const [simText, setSimText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  const isLive = ['queued', 'initiated', 'ringing', 'answered', 'in_progress', 'transferring'].includes(
+    call.status,
+  );
+
+  useEffect(() => {
+    transcriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [transcripts.length]);
+
+  const req = call.extractedRequirements || {};
+  const currentStageIdx = Math.max(
+    0,
+    STAGES.findIndex((s) => (call.conversationStage || '').toLowerCase().includes(s)),
+  );
+
+  const handleEndCall = async () => {
+    if (!window.confirm(`End call with ${call.customerName || call.phoneNumber}?`)) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/voice/calls/${call.id}/hangup`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'OpenWA-Dashboard' },
+      });
+      if (res.ok) {
+        onActionComplete('Call ended.');
+        onRefresh();
+      } else {
+        onActionComplete('Failed to end call.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTransfer = async () => {
+    if (!window.confirm('Transfer this call to a human agent?')) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/voice/calls/${call.id}/transfer`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+        body: JSON.stringify({
+          targetEmployeeId: 'emp-1',
+          targetPhoneE164: '+919999999999',
+          reason: 'Customer requested human agent',
+        }),
+      });
+      if (res.ok) {
+        onActionComplete('Call transferred to human agent.');
+        onRefresh();
+      } else {
+        onActionComplete('Failed to transfer call.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSimulate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!simText.trim()) return;
+    setBusy(true);
+    try {
+      const res = await fetch(`/api/voice/calls/${call.id}/utterance`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+        body: JSON.stringify({ utterance: simText.trim() }),
+      });
+      if (res.ok) {
+        setSimText('');
+        onRefresh();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div
+      onClick={onClose}
+      style={{
+        position: 'fixed',
+        inset: 0,
+        background: 'rgba(15, 23, 42, 0.55)',
+        backdropFilter: 'blur(6px)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        padding: 16,
+        zIndex: 9999,
+      }}
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          width: 920,
+          maxWidth: '96vw',
+          maxHeight: '90vh',
+          background: '#fff',
+          borderRadius: 14,
+          boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)',
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden',
+        }}
+      >
+        {/* Modal Header */}
+        <div
+          style={{
+            padding: '16px 22px',
+            borderBottom: '1px solid #e2e8f0',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: 12,
+            background: '#f8fafc',
+          }}
+        >
+          <div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <h2 style={{ margin: 0, fontSize: 18, color: '#0f172a' }}>
+                {call.customerName || 'Unknown Caller'}
+              </h2>
+              <span
+                style={{
+                  padding: '2px 10px',
+                  borderRadius: 999,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  background: isLive ? '#dcfce7' : '#f1f5f9',
+                  color: isLive ? '#15803d' : '#475569',
+                  textTransform: 'capitalize',
+                }}
+              >
+                {call.status.replace(/_/g, ' ')}
+              </span>
+            </div>
+            <div style={{ fontSize: 13, color: '#64748b', marginTop: 2 }}>
+              {call.phoneNumber} • {call.direction.toUpperCase()} • {call.language?.toUpperCase() || 'N/A'} •{' '}
+              {call.durationSeconds || 0}s
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              onClick={onRefresh}
+              disabled={busy}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '6px 12px',
+                borderRadius: 6,
+                border: '1px solid #cbd5e1',
+                background: '#fff',
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <RefreshCw size={13} />
+              Refresh
+            </button>
+            {call.crmContactId && (
+              <a
+                href={`/crm/contacts?id=${call.crmContactId}`}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '6px 12px',
+                  borderRadius: 6,
+                  border: '1px solid #bfdbfe',
+                  background: '#eff6ff',
+                  color: '#1d4ed8',
+                  fontSize: 12,
+                  fontWeight: 600,
+                  textDecoration: 'none',
+                }}
+              >
+                <ExternalLink size={13} />
+                CRM Profile
+              </a>
+            )}
+            {isLive && (
+              <>
+                <button
+                  onClick={() => void handleTransfer()}
+                  disabled={busy}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: '1px solid #d8b4fe',
+                    background: '#faf5ff',
+                    color: '#7e22ce',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <PhoneForwarded size={13} />
+                  Transfer
+                </button>
+                <button
+                  onClick={() => void handleEndCall()}
+                  disabled={busy}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: '1px solid #fecaca',
+                    background: '#fef2f2',
+                    color: '#b91c1c',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  <PhoneOff size={13} />
+                  End Call
+                </button>
+              </>
+            )}
+            <button
+              onClick={onClose}
+              style={{
+                padding: '6px 10px',
+                borderRadius: 6,
+                border: '1px solid #cbd5e1',
+                background: '#fff',
+                cursor: 'pointer',
+              }}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Modal Body */}
+        <div style={{ padding: 20, overflowY: 'auto', display: 'grid', gap: 16 }}>
+          {/* Stage Progress */}
+          <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, padding: 12 }}>
+            <div style={{ fontSize: 12, fontWeight: 600, color: '#475569', marginBottom: 8 }}>
+              Conversation Stage: <span style={{ color: '#0f172a', textTransform: 'capitalize' }}>{(call.conversationStage || 'greeting').replace(/_/g, ' ')}</span>
+            </div>
+            <div style={{ display: 'flex', gap: 4 }}>
+              {STAGES.map((st, idx) => (
+                <div
+                  key={st}
+                  title={st}
+                  style={{
+                    flex: 1,
+                    height: 6,
+                    borderRadius: 999,
+                    background: idx <= currentStageIdx ? '#2563eb' : '#e2e8f0',
+                  }}
+                />
+              ))}
+            </div>
+          </div>
+
+          {/* 2-Column Info Grid */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 }}>
+            {/* A. Customer Info */}
+            <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', marginBottom: 8 }}>
+                Customer Information
+              </div>
+              <div style={{ fontSize: 12, display: 'grid', gap: 5, color: '#334155' }}>
+                <div><strong>Name:</strong> {call.customerName || crmContact?.name || 'Unknown Caller'}</div>
+                <div><strong>Phone:</strong> {call.phoneNumber}</div>
+                <div><strong>CRM Contact ID:</strong> {call.crmContactId || 'Not Linked'}</div>
+                <div><strong>Lead Status:</strong> {crmContact?.leadStatus || 'N/A'}</div>
+                <div><strong>Source:</strong> {crmContact?.source || 'N/A'}</div>
+                <div><strong>Assigned Employee:</strong> {call.assignedEmployeeId || crmContact?.assignedEmployeeId || 'Unassigned'}</div>
+              </div>
+            </div>
+
+            {/* B. Call Info */}
+            <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', marginBottom: 8 }}>
+                Call Information
+              </div>
+              <div style={{ fontSize: 12, display: 'grid', gap: 5, color: '#334155' }}>
+                <div><strong>Call ID:</strong> <span style={{ fontFamily: 'monospace' }}>{call.id.slice(0, 12)}...</span></div>
+                <div><strong>Provider SID:</strong> <span style={{ fontFamily: 'monospace' }}>{call.providerCallId || 'N/A'}</span></div>
+                <div><strong>Provider:</strong> {call.provider?.toUpperCase()}</div>
+                <div><strong>Started:</strong> {formatDateTime(call.startedAt || call.createdAt)}</div>
+                <div><strong>Answered:</strong> {formatDateTime(call.answeredAt)}</div>
+                <div><strong>Ended:</strong> {formatDateTime(call.endedAt)}</div>
+                <div><strong>Result:</strong> {call.outcome || call.status}</div>
+              </div>
+            </div>
+
+            {/* C. AI Agent & Quality */}
+            <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', marginBottom: 8 }}>
+                AI Agent &amp; Performance
+              </div>
+              <div style={{ fontSize: 12, display: 'grid', gap: 5, color: '#334155' }}>
+                <div><strong>Agent Name:</strong> {agentName || 'Jainam AI'}</div>
+                <div><strong>Gemini AI:</strong> {providerStatus?.gemini ? 'Connected' : 'Disconnected'}</div>
+                <div><strong>Sarvam AI:</strong> {providerStatus?.sarvam ? 'Connected' : 'Disconnected'}</div>
+                <div><strong>Twilio:</strong> {providerStatus?.twilio ? 'Connected' : 'Disconnected'}</div>
+                <div><strong>Language:</strong> {call.language?.toUpperCase() || 'N/A'}</div>
+                <div><strong>Turn Count:</strong> {transcripts.length}</div>
+              </div>
+            </div>
+          </div>
+
+          {/* D. Travel Requirements */}
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', marginBottom: 8 }}>
+              Extracted Travel Requirements
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, fontSize: 12, color: '#334155' }}>
+              <div><strong>Destination:</strong> {valOrNotProvided(req.destination)}</div>
+              <div><strong>Travel Date:</strong> {valOrNotProvided(req.travelDate || req.travelStartDate)}</div>
+              <div><strong>Days:</strong> {valOrNotProvided(req.days || req.duration)}</div>
+              <div><strong>Adults:</strong> {valOrNotProvided(req.adults)}</div>
+              <div><strong>Children:</strong> {valOrNotProvided(req.children)}</div>
+              <div><strong>Travellers:</strong> {valOrNotProvided(req.travellers || req.pax)}</div>
+              <div><strong>Trip Type:</strong> {valOrNotProvided(req.tripType || req.category)}</div>
+              <div><strong>Budget:</strong> {valOrNotProvided(req.budget)}</div>
+              <div><strong>Hotel Pref:</strong> {valOrNotProvided(req.hotelCategory || req.hotelPreference)}</div>
+            </div>
+          </div>
+
+          {/* Live Conversation Transcript */}
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14, background: '#f8fafc' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 13, fontWeight: 700, color: '#0f172a' }}>
+                <MessageSquare size={15} />
+                Conversation Transcript ({transcripts.length})
+              </div>
+              <span style={{ fontSize: 11, color: '#64748b' }}>
+                {isLive ? 'Auto-updating every 3s' : 'Final saved transcript'}
+              </span>
+            </div>
+
+            <div style={{ maxHeight: 260, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 8, paddingRight: 4 }}>
+              {transcripts.length === 0 ? (
+                <div style={{ fontSize: 12, color: '#64748b', textAlign: 'center', padding: 20 }}>
+                  No conversation messages recorded yet.
+                </div>
+              ) : (
+                transcripts.map((t) => {
+                  const isCustomer = t.speaker === 'customer';
+                  return (
+                    <div
+                      key={t.id}
+                      style={{
+                        alignSelf: isCustomer ? 'flex-start' : 'flex-end',
+                        maxWidth: '80%',
+                        padding: '8px 12px',
+                        borderRadius: 10,
+                        background: isCustomer ? '#fff' : '#eff6ff',
+                        border: `1px solid ${isCustomer ? '#e2e8f0' : '#bfdbfe'}`,
+                        fontSize: 13,
+                      }}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: '#64748b', marginBottom: 3 }}>
+                        {isCustomer ? <User size={12} /> : <Bot size={12} color="#2563eb" />}
+                        <strong>{isCustomer ? 'Customer' : 'AI Agent'}</strong>
+                        <span>• {new Date(t.createdAt).toLocaleTimeString()}</span>
+                        {t.language && <span>• {t.language.toUpperCase()}</span>}
+                      </div>
+                      <div style={{ color: '#0f172a', lineHeight: 1.4 }}>{t.text}</div>
+                    </div>
+                  );
+                })
+              )}
+              <div ref={transcriptEndRef} />
+            </div>
+
+            {isLive && (
+              <form onSubmit={handleSimulate} style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+                <input
+                  type="text"
+                  placeholder="Test customer message (e.g. Dubai 5 days under 50k)..."
+                  value={simText}
+                  onChange={(e) => setSimText(e.target.value)}
+                  style={{ flex: 1, padding: '8px 12px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 12 }}
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  style={{
+                    padding: '8px 14px',
+                    borderRadius: 6,
+                    background: '#2563eb',
+                    color: '#fff',
+                    border: 'none',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Send
+                </button>
+              </form>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

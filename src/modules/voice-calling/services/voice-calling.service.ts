@@ -500,22 +500,35 @@ export class VoiceCallingService {
   async listCalls(filters: {
     status?: string;
     direction?: string;
+    language?: string;
+    liveOnly?: boolean;
+    sortBy?: string;
+    sortOrder?: 'ASC' | 'DESC';
     search?: string;
     take?: number;
     skip?: number;
   }) {
+    const liveStatuses = ['queued', 'initiated', 'ringing', 'answered', 'in_progress', 'transferring'];
     const qb = this.callRepo.createQueryBuilder('c');
+    if (filters.liveOnly) {
+      qb.andWhere('c.status IN (:...liveStatuses)', { liveStatuses });
+    }
     if (filters.status && filters.status !== 'all') {
       qb.andWhere('c.status = :status', { status: filters.status });
     }
     if (filters.direction && filters.direction !== 'all') {
       qb.andWhere('c.direction = :direction', { direction: filters.direction });
     }
+    if (filters.language && filters.language !== 'all') {
+      qb.andWhere('c.language = :language', { language: filters.language });
+    }
     if (filters.search?.trim()) {
       const s = `%${filters.search.trim().toLowerCase()}%`;
       qb.andWhere('(LOWER(c.phoneNumber) LIKE :s OR LOWER(c.customerName) LIKE :s)', { s });
     }
-    qb.orderBy('c.createdAt', 'DESC').take(filters.take || 50).skip(filters.skip || 0);
+    const sortCol = filters.sortBy === 'durationSeconds' ? 'c.durationSeconds' : 'c.createdAt';
+    const sortDir = filters.sortOrder === 'ASC' ? 'ASC' : 'DESC';
+    qb.orderBy(sortCol, sortDir).take(filters.take || 50).skip(filters.skip || 0);
     const [items, total] = await qb.getManyAndCount();
     return { items, total };
   }
@@ -524,7 +537,42 @@ export class VoiceCallingService {
     const call = await this.callRepo.findOne({ where: { id: callId } });
     if (!call) throw new NotFoundException('Call not found');
     const transcripts = await this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } });
-    return { call, transcripts };
+    const settings = await this.getOrCreateSettings();
+    let crmContact: CrmContact | null = null;
+    if (call.crmContactId) {
+      try {
+        crmContact = await this.contactsService.findById(call.crmContactId);
+      } catch {
+        crmContact = null;
+      }
+    }
+    return {
+      call,
+      transcripts,
+      crmContact,
+      agentName: settings.agentName,
+      providerStatus: {
+        gemini: Boolean(process.env.GEMINI_API_KEY),
+        sarvam: Boolean(process.env.SARVAM_API_KEY),
+        twilio: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN),
+      },
+    };
+  }
+
+  async hangupCall(callId: string) {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+    let providerHungUp = false;
+    if (call.providerCallId) {
+      try {
+        providerHungUp = await this.getProvider(call.provider).hangupCall(call.providerCallId);
+      } catch (err) {
+        this.logger.warn(`hangupCall provider error for ${callId}: ${(err as Error).message}`);
+      }
+    }
+    const finalStatus: VoiceCall['status'] = call.answeredAt ? 'completed' : 'failed';
+    const updated = await this.completeCall(callId, { status: finalStatus });
+    return { ok: true, providerHungUp, call: updated };
   }
 
   async listCampaigns() {

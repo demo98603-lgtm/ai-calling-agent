@@ -51,6 +51,10 @@ export class VoiceCallingController {
   async listCalls(
     @Query('status') status?: string,
     @Query('direction') direction?: string,
+    @Query('language') language?: string,
+    @Query('liveOnly') liveOnly?: string,
+    @Query('sortBy') sortBy?: string,
+    @Query('sortOrder') sortOrder?: 'ASC' | 'DESC',
     @Query('search') search?: string,
     @Query('take') take?: string,
     @Query('skip') skip?: string,
@@ -58,6 +62,10 @@ export class VoiceCallingController {
     return this.voiceService.listCalls({
       status,
       direction,
+      language,
+      liveOnly: liveOnly === 'true',
+      sortBy,
+      sortOrder,
       search,
       take: take ? Number(take) : 50,
       skip: skip ? Number(skip) : 0,
@@ -108,6 +116,11 @@ export class VoiceCallingController {
     @Body() body: { targetEmployeeId: string; targetPhoneE164: string; reason?: string },
   ) {
     return this.voiceService.transferCall(id, body.targetEmployeeId, body.targetPhoneE164, body.reason);
+  }
+
+  @Post('calls/:id/hangup')
+  async hangupCall(@Param('id') id: string) {
+    return this.voiceService.hangupCall(id);
   }
 
   @Get('settings')

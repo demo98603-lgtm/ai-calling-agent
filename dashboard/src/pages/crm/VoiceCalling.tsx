@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { VoiceOverviewTab } from './VoiceOverviewTab';
+import { VoiceLiveCallsTab } from './VoiceLiveCallsTab';
+import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
 
 interface VoiceCallItem {
   id: string;
@@ -16,15 +18,6 @@ interface VoiceCallItem {
   whatsappShared?: boolean;
   extractedRequirements?: Record<string, unknown>;
   recommendedPackageIds?: string[];
-  createdAt: string;
-}
-
-interface TranscriptItem {
-  id: string;
-  speaker: string;
-  text: string;
-  language: string;
-  stage?: string;
   createdAt: string;
 }
 
@@ -58,7 +51,7 @@ type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns';
 export const VoiceCalling: React.FC = () => {
   const [tab, setTab] = useState<TabKey>('overview');
   const [calls, setCalls] = useState<VoiceCallItem[]>([]);
-  const [selectedCall, setSelectedCall] = useState<{ call: VoiceCallItem; transcripts: TranscriptItem[] } | null>(null);
+  const [selectedCall, setSelectedCall] = useState<CallDetailsPayload | null>(null);
   const [settings, setSettings] = useState<AgentSettings | null>(null);
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [search, setSearch] = useState('');
@@ -66,7 +59,6 @@ export const VoiceCalling: React.FC = () => {
   const [directionFilter, setDirectionFilter] = useState('all');
   const [outboundPhone, setOutboundPhone] = useState('');
   const [campaignName, setCampaignName] = useState('');
-  const [simText, setSimText] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
 
   const loadAll = async () => {
@@ -215,10 +207,17 @@ export const VoiceCalling: React.FC = () => {
         />
       )}
 
-      {(tab === 'live' || tab === 'history') && (
+      {tab === 'live' && (
+        <VoiceLiveCallsTab
+          agentName={settings?.agentName}
+          onOpenCallDetails={(id) => void openCallDetails(id)}
+          onStatusMessage={(msg) => setStatusMsg(msg)}
+        />
+      )}
+
+      {tab === 'history' && (
         <div>
-          {tab === 'history' && (
-            <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
+          <div style={{ display: 'flex', gap: 10, marginBottom: 14 }}>
               <input
                 type="text"
                 placeholder="Search name or phone..."
@@ -240,7 +239,6 @@ export const VoiceCalling: React.FC = () => {
                 <option value="missed">Missed</option>
               </select>
             </div>
-          )}
 
           <table style={{ width: '100%', borderCollapse: 'collapse', background: '#fff', border: '1px solid #e2e8f0' }}>
             <thead>
@@ -256,7 +254,7 @@ export const VoiceCalling: React.FC = () => {
               </tr>
             </thead>
             <tbody>
-              {(tab === 'live' ? liveCalls : calls).map((c) => (
+              {(calls).map((c) => (
                 <tr key={c.id} style={{ borderTop: '1px solid #e2e8f0' }}>
                   <td style={{ padding: 10 }}>{c.customerName || 'Unknown Caller'}</td>
                   <td style={{ padding: 10 }}>{c.phoneNumber}</td>
@@ -373,177 +371,15 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {selectedCall && (
-        <div
-          onClick={() => setSelectedCall(null)}
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'rgba(15, 23, 42, 0.5)',
-            backdropFilter: 'blur(6px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: 16,
-            zIndex: 9999,
+        <VoiceCallDetailsModal
+          data={selectedCall}
+          onClose={() => setSelectedCall(null)}
+          onRefresh={() => {
+            void openCallDetails(selectedCall.call.id);
+            void loadAll();
           }}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{
-              width: 640,
-              maxWidth: '95vw',
-              maxHeight: '88vh',
-              background: '#fff',
-              borderRadius: 14,
-              boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)',
-              padding: 22,
-              overflowY: 'auto',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 14,
-            }}
-          >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: 10 }}>
-              <div>
-                <h2 style={{ margin: 0, fontSize: 18 }}>{selectedCall.call.customerName || 'Unknown Caller'}</h2>
-                <div style={{ fontSize: 13, color: '#64748b' }}>
-                  {selectedCall.call.phoneNumber} • {selectedCall.call.status} • {selectedCall.call.language} • {selectedCall.call.durationSeconds}s
-                </div>
-              </div>
-              <button onClick={() => setSelectedCall(null)} style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}>
-                Close
-              </button>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-              <button
-                onClick={async () => {
-                  const res = await fetch(`/api/voice/calls/${selectedCall.call.id}/complete`, {
-                    method: 'POST',
-                    credentials: 'include',
-                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-                    body: JSON.stringify({ status: 'completed' }),
-                  });
-                  if (res.ok) {
-                    void openCallDetails(selectedCall.call.id);
-                    void loadAll();
-                  }
-                }}
-                style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#0f172a', color: '#fff', cursor: 'pointer', fontSize: 12 }}
-              >
-                Complete &amp; Summarize
-              </button>
-              {selectedCall.call.recommendedPackageIds?.[0] && (
-                <button
-                  onClick={async () => {
-                    const res = await fetch(`/api/voice/calls/${selectedCall.call.id}/whatsapp-share`, {
-                      method: 'POST',
-                      credentials: 'include',
-                      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-                      body: JSON.stringify({ packageId: selectedCall.call.recommendedPackageIds![0] }),
-                    });
-                    if (res.ok) {
-                      setStatusMsg('Package shared on WhatsApp.');
-                      void openCallDetails(selectedCall.call.id);
-                    }
-                  }}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#16a34a', color: '#fff', cursor: 'pointer', fontSize: 12 }}
-                >
-                  Share on WhatsApp
-                </button>
-              )}
-              <button
-                onClick={async () => {
-                  const res = await fetch(`/api/voice/calls/${selectedCall.call.id}/transfer`, {
-                    method: 'POST',
-                    credentials: 'include',
-                    headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-                    body: JSON.stringify({ targetEmployeeId: 'admin', targetPhoneE164: selectedCall.call.phoneNumber, reason: 'Executive handover from dashboard' }),
-                  });
-                  if (res.ok) {
-                    void openCallDetails(selectedCall.call.id);
-                    void loadAll();
-                  }
-                }}
-                style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer', fontSize: 12 }}
-              >
-                Transfer to Human
-              </button>
-            </div>
-
-            {selectedCall.call.extractedRequirements && Object.keys(selectedCall.call.extractedRequirements).length > 0 && (
-              <div style={{ padding: 10, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 13 }}>
-                <strong>Extracted Requirements:</strong>{' '}
-                {Object.entries(selectedCall.call.extractedRequirements)
-                  .map(([k, v]) => `${k}: ${String(v)}`)
-                  .join(' | ')}
-              </div>
-            )}
-
-            <div style={{ padding: 10, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 13 }}>
-              <strong>Summary:</strong> {selectedCall.call.summary || 'No summary yet.'}
-            </div>
-
-            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <strong style={{ fontSize: 14 }}>Conversation Transcript ({selectedCall.transcripts.length})</strong>
-              {selectedCall.transcripts.length === 0 ? (
-                <div style={{ fontSize: 13, color: '#64748b' }}>No conversation messages yet.</div>
-              ) : (
-                selectedCall.transcripts.map((t) => {
-                  const isAi = t.speaker === 'ai';
-                  return (
-                    <div
-                      key={t.id}
-                      style={{
-                        alignSelf: isAi ? 'flex-start' : 'flex-end',
-                        maxWidth: '85%',
-                        padding: '8px 12px',
-                        borderRadius: 10,
-                        background: isAi ? '#eff6ff' : '#f1f5f9',
-                        border: `1px solid ${isAi ? '#bfdbfe' : '#e2e8f0'}`,
-                        fontSize: 13,
-                      }}
-                    >
-                      <div style={{ fontSize: 11, fontWeight: 700, color: isAi ? '#1d4ed8' : '#334155', marginBottom: 2 }}>
-                        {t.speaker.toUpperCase()} • {t.language}
-                      </div>
-                      <div>{t.text}</div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!simText.trim()) return;
-                const res = await fetch(`/api/voice/calls/${selectedCall.call.id}/utterance`, {
-                  method: 'POST',
-                  credentials: 'include',
-                  headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-                  body: JSON.stringify({ utterance: simText.trim() }),
-                });
-                if (res.ok) {
-                  setSimText('');
-                  void openCallDetails(selectedCall.call.id);
-                }
-              }}
-              style={{ display: 'flex', gap: 8, borderTop: '1px solid #e2e8f0', paddingTop: 10 }}
-            >
-              <input
-                type="text"
-                placeholder="Simulate customer message (e.g. Dubai 5 days under 50k)..."
-                value={simText}
-                onChange={(e) => setSimText(e.target.value)}
-                style={{ flex: 1, padding: '8px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
-              />
-              <button type="submit" style={{ padding: '8px 14px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', cursor: 'pointer', fontSize: 13 }}>
-                Send
-              </button>
-            </form>
-          </div>
-        </div>
+          onActionComplete={(msg) => setStatusMsg(msg)}
+        />
       )}
     </div>
   );

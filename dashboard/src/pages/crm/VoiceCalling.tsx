@@ -403,8 +403,36 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {selectedCall && (
-        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', display: 'flex', justifyContent: 'flex-end', zIndex: 2000 }}>
-          <div style={{ width: 520, maxWidth: '100vw', background: '#fff', height: '100%', padding: 20, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 14 }}>
+        <div
+          onClick={() => setSelectedCall(null)}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(15, 23, 42, 0.5)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 16,
+            zIndex: 9999,
+          }}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              width: 640,
+              maxWidth: '95vw',
+              maxHeight: '88vh',
+              background: '#fff',
+              borderRadius: 14,
+              boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)',
+              padding: 22,
+              overflowY: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 14,
+            }}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderBottom: '1px solid #e2e8f0', paddingBottom: 10 }}>
               <div>
                 <h2 style={{ margin: 0, fontSize: 18 }}>{selectedCall.call.customerName || 'Unknown Caller'}</h2>

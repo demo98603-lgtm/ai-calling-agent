@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Bot,
   ExternalLink,
@@ -179,19 +180,23 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
     }
   };
 
-  return (
+  return createPortal(
     <div
       onClick={onClose}
       style={{
         position: 'fixed',
-        inset: 0,
+        top: 0,
+        left: 0,
+        right: 0,
+        bottom: 0,
         background: 'rgba(15, 23, 42, 0.55)',
-        backdropFilter: 'blur(6px)',
+        backdropFilter: 'blur(8px)',
+        WebkitBackdropFilter: 'blur(8px)',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
-        padding: 16,
-        zIndex: 9999,
+        padding: 20,
+        zIndex: 99999,
       }}
     >
       <div
@@ -512,6 +517,7 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
           </div>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 };

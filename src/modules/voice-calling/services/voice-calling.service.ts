@@ -169,6 +169,9 @@ export class VoiceCallingService {
       });
       saved.providerCallId = res.providerCallId || saved.providerCallId;
       saved.status = res.status === 'failed' ? 'failed' : 'ringing';
+      if (res.status === 'failed' && res.raw) {
+        saved.summary = typeof res.raw === 'string' ? res.raw : JSON.stringify(res.raw);
+      }
       await this.callRepo.save(saved);
     }
 

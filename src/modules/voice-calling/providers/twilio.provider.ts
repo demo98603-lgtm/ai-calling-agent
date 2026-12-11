@@ -52,7 +52,9 @@ export class TwilioVoiceProvider implements IVoiceProvider {
     });
 
     if (!res.ok) {
-      return { providerCallId: '', status: 'failed', raw: await res.text() };
+      const errText = await res.text();
+      console.error(`[TwilioVoiceProvider] initiateOutboundCall failed: ${res.status} ${errText}`);
+      return { providerCallId: '', status: 'failed', raw: errText };
     }
     const data = (await res.json()) as { sid?: string };
     return { providerCallId: data.sid || `twilio-${req.callId}`, status: 'initiated', raw: data };

@@ -68,6 +68,9 @@ export class VoiceAgentSettings {
   @Column({ type: 'boolean', default: true })
   isActive!: boolean;
 
+  @Column({ type: jsonColumnType(), nullable: true })
+  extraConfig?: Record<string, unknown> | null;
+
   @UpdateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
   updatedAt?: Date | null;
 }

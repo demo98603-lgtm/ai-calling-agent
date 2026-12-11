@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { VoiceOverviewTab } from './VoiceOverviewTab';
 import { VoiceLiveCallsTab } from './VoiceLiveCallsTab';
 import { VoiceHistoryTab } from './VoiceHistoryTab';
+import { VoiceSettingsTab, type VoiceSettingsData } from './VoiceSettingsTab';
 import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
 
 interface VoiceCallItem {
@@ -22,20 +23,6 @@ interface VoiceCallItem {
   createdAt: string;
 }
 
-interface AgentSettings {
-  agentName: string;
-  provider: 'bolna' | 'twilio' | 'plivo';
-  voiceId: string;
-  voiceName: string;
-  speakingSpeed: number;
-  greetingMessage: string;
-  workingHoursStart: string;
-  workingHoursEnd: string;
-  maxCallDurationSeconds: number;
-  recordingConsentRequired: boolean;
-  dndCheckEnabled: boolean;
-}
-
 interface CampaignItem {
   id: string;
   name: string;
@@ -53,7 +40,7 @@ export const VoiceCalling: React.FC = () => {
   const [tab, setTab] = useState<TabKey>('overview');
   const [calls, setCalls] = useState<VoiceCallItem[]>([]);
   const [selectedCall, setSelectedCall] = useState<CallDetailsPayload | null>(null);
-  const [settings, setSettings] = useState<AgentSettings | null>(null);
+  const [settings, setSettings] = useState<VoiceSettingsData | null>(null);
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [outboundPhone, setOutboundPhone] = useState('');
   const [campaignName, setCampaignName] = useState('');
@@ -221,69 +208,12 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {tab === 'settings' && settings && (
-        <form onSubmit={handleSaveSettings} style={{ display: 'grid', gap: 12, maxWidth: 600, background: '#fff', padding: 20, borderRadius: 8, border: '1px solid #e2e8f0' }}>
-          <label>
-            Agent Name
-            <input
-              type="text"
-              value={settings.agentName}
-              onChange={(e) => setSettings({ ...settings, agentName: e.target.value })}
-              style={{ width: '100%', padding: 8, marginTop: 4 }}
-            />
-          </label>
-          <label>
-            Voice Provider
-            <select
-              value={settings.provider}
-              onChange={(e) => setSettings({ ...settings, provider: e.target.value as AgentSettings['provider'] })}
-              style={{ width: '100%', padding: 8, marginTop: 4 }}
-            >
-              <option value="bolna">Bolna AI</option>
-              <option value="twilio">Twilio</option>
-              <option value="plivo">Plivo</option>
-            </select>
-          </label>
-          <label>
-            Greeting Message
-            <textarea
-              rows={3}
-              value={settings.greetingMessage}
-              onChange={(e) => setSettings({ ...settings, greetingMessage: e.target.value })}
-              style={{ width: '100%', padding: 8, marginTop: 4 }}
-            />
-          </label>
-          <div style={{ display: 'flex', gap: 12 }}>
-            <label style={{ flex: 1 }}>
-              Working Hours Start
-              <input
-                type="text"
-                value={settings.workingHoursStart}
-                onChange={(e) => setSettings({ ...settings, workingHoursStart: e.target.value })}
-                style={{ width: '100%', padding: 8, marginTop: 4 }}
-              />
-            </label>
-            <label style={{ flex: 1 }}>
-              Working Hours End
-              <input
-                type="text"
-                value={settings.workingHoursEnd}
-                onChange={(e) => setSettings({ ...settings, workingHoursEnd: e.target.value })}
-                style={{ width: '100%', padding: 8, marginTop: 4 }}
-              />
-            </label>
-          </div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              type="checkbox"
-              checked={settings.dndCheckEnabled}
-              onChange={(e) => setSettings({ ...settings, dndCheckEnabled: e.target.checked })}
-            />
-            Enforce DND &amp; Opt-Out Compliance
-          </label>
-          <button type="submit" style={{ padding: '10px 16px', background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
-            Save Settings
-          </button>
-        </form>
+        <VoiceSettingsTab
+          settings={settings}
+          onChange={(next) => setSettings(next)}
+          onSave={handleSaveSettings}
+          onStatusMessage={(msg) => setStatusMsg(msg)}
+        />
       )}
 
       {tab === 'campaigns' && (

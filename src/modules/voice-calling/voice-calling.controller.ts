@@ -166,6 +166,74 @@ export class VoiceCallingController {
     return this.voiceService.updateSettings(body);
   }
 
+  @Post('settings/test-gemini')
+  async testGemini(@Body() body: { message: string; language?: string; systemPrompt?: string }) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return { ok: false, error: 'GEMINI_API_KEY is not configured on the server.' };
+    }
+    try {
+      const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+      const prompt = [
+        body.systemPrompt || 'You are Aarav, a friendly travel consultant for Jainam Tours & Travellers. Reply in 1-2 short sentences.',
+        `Language: ${body.language || 'en'}`,
+        `Customer: ${body.message}`,
+      ].join('\n\n');
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
+        },
+      );
+      if (!res.ok) {
+        const errText = await res.text();
+        return { ok: false, error: `Gemini API error (${res.status}): ${errText.slice(0, 200)}` };
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
+      return { ok: true, model, reply };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  @Post('settings/test-sarvam')
+  async testSarvam(@Body() body: { text: string; language?: string; speaker?: string }) {
+    const apiKey = process.env.SARVAM_API_KEY;
+    if (!apiKey) {
+      return { ok: false, error: 'SARVAM_API_KEY is not configured on the server.' };
+    }
+    try {
+      const langMap: Record<string, string> = { gu: 'gu-IN', hi: 'hi-IN', en: 'en-IN' };
+      const targetLang = langMap[body.language || 'en'] || 'en-IN';
+      const res = await fetch('https://api.sarvam.ai/text-to-speech', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'api-subscription-key': apiKey,
+        },
+        body: JSON.stringify({
+          inputs: [body.text || 'Namaste! Welcome to Jainam Tours and Travellers.'],
+          target_language_code: targetLang,
+          speaker: body.speaker || 'meera',
+          model: 'bulbul:v1',
+        }),
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        return { ok: false, error: `Sarvam API error (${res.status}): ${errText.slice(0, 200)}` };
+      }
+      const data = (await res.json()) as { audios?: string[] };
+      return { ok: true, audioBase64: data.audios?.[0] || null, language: targetLang };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
   @Get('campaigns')
   async listCampaigns() {
     return this.voiceService.listCampaigns();

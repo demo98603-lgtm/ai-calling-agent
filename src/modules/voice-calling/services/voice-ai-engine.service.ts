@@ -299,7 +299,10 @@ export class VoiceAiEngineService {
     }
     if (packages.length > 0 && reqs.destination) {
       const p = packages[0];
-      return `We have ${p.name} for ${p.destination}, ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. Would you like me to share the full itinerary on WhatsApp or check another budget?`;
+      const highlights = Array.isArray(p.itinerary) && p.itinerary.length > 0
+        ? p.itinerary.slice(0, 2).map((d: { title?: string }) => d.title).filter(Boolean).join(', ')
+        : p.description?.slice(0, 90) || '';
+      return `For ${p.destination}, we have our popular ${p.name} package for ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. It includes ${p.hotelCategory || 'comfortable'} hotel stay${p.meals ? ` with ${p.meals}` : ''}${highlights ? `, covering ${highlights}` : ''}. Would you like me to share the full day-by-day itinerary on your WhatsApp?`;
     }
     if (lang === 'gu' || lang === 'gu-en') {
       return 'Namaste! Jainam Tours & Travellers ma tamaru swagat chhe. Tamne kya destination ni trip plan karvi chhe?';

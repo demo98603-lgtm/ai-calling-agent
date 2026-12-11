@@ -209,6 +209,20 @@ export class VoiceCallingService {
     await this.callRepo.save(call);
     await this.appendTranscript(callId, 'ai', turn.replyText, turn.detectedLanguage, turn.nextStage);
 
+    // Live-sync extracted requirements to CRM contact so data is never lost
+    const reqs = turn.extractedRequirements || {};
+    if (call.crmContactId && (reqs.destination || reqs.budget || reqs.adults)) {
+      const existing = await this.contactsService.findById(call.crmContactId).catch(() => null);
+      if (existing) {
+        await this.contactsService.update(existing.id, {
+          destination: (reqs.destination as string) || existing.destination || undefined,
+          budget: (reqs.budget as number) || existing.budget || undefined,
+          adults: (reqs.adults as number) || existing.adults || undefined,
+          leadStatus: existing.leadStatus === 'new' && reqs.destination ? 'qualified' : existing.leadStatus,
+        }).catch(() => undefined);
+      }
+    }
+
     return { call, turn };
   }
 

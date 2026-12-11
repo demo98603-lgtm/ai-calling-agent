@@ -128,6 +128,7 @@ export class VoiceCallingController {
       const callSid = String(body.CallSid || '');
       let replyText = settings.greetingMessage;
 
+      let gatherLang = 'en-IN';
       if (speech && callSid) {
         const fromPhone = String(body.From || body.To || '');
         const call = await this.voiceService.handleInboundCall({
@@ -137,13 +138,17 @@ export class VoiceCallingController {
         });
         const result = await this.voiceService.processCustomerUtterance(call.id, speech);
         replyText = result.turn.replyText;
+        const lang = result.turn.detectedLanguage;
+        if (lang === 'gu' || lang === 'gu-en') gatherLang = 'gu-IN';
+        else if (lang === 'hi' || lang === 'hi-en') gatherLang = 'hi-IN';
+        else if (lang === 'ar') gatherLang = 'ar-AE';
       }
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="en-IN">
+  <Gather input="speech" action="${actionUrl}" method="POST" speechTimeout="auto" language="${gatherLang}">
     <Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>
   </Gather>
   <Say voice="Polly.Kajal-Neural" language="en-IN">Thank you for calling Jainam Tours and Travellers. Goodbye!</Say>

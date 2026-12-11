@@ -1,19 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { VoiceOverviewTab } from './VoiceOverviewTab';
 
-interface OverviewStats {
-  totalCalls: number;
-  inboundCalls: number;
-  outboundCalls: number;
-  answeredCalls: number;
-  missedCalls: number;
-  completedCalls: number;
-  avgDurationSeconds: number;
-  qualifiedLeads: number;
-  bookingsGenerated: number;
-  followUpRequired: number;
-}
-
 interface VoiceCallItem {
   id: string;
   provider: string;

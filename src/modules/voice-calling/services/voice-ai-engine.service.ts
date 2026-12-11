@@ -162,11 +162,10 @@ export class VoiceAiEngineService {
 
     // Try Gemini if configured
     const apiKey = await this.resolveGeminiApiKey();
-    const gemini = this.geminiService as unknown as { generateReply?: (opts: unknown) => Promise<{ text?: string }> } | undefined;
-    if (apiKey && gemini?.generateReply) {
+    if (apiKey && this.geminiService) {
       try {
         const systemPrompt = this.buildSystemPrompt(detectedLanguage, nextStage, mergedReqs, packages, contact);
-        const geminiRes = await gemini.generateReply({
+        const geminiRes = await this.geminiService.generateResponse({
           apiKey,
           systemPrompt,
           history: history.slice(-10).map((h) => ({
@@ -214,11 +213,10 @@ export class VoiceAiEngineService {
     }
 
     const apiKey = await this.resolveGeminiApiKey();
-    const gemini = this.geminiService as unknown as { generateReply?: (opts: unknown) => Promise<{ text?: string }> } | undefined;
-    if (apiKey && gemini?.generateReply) {
+    if (apiKey && this.geminiService) {
       try {
         const convo = transcripts.map((t) => `${t.speaker.toUpperCase()}: ${t.text}`).join('\n');
-        const res = await gemini.generateReply({
+        const res = await this.geminiService.generateResponse({
           apiKey,
           systemPrompt:
             'Summarize this travel sales call in 3-4 concise bullet points: customer intent, travel requirements, packages discussed, and next action.',

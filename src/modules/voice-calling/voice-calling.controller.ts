@@ -159,9 +159,38 @@ export class VoiceCallingController {
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
       let speakTag = `<Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>`;
 
-      const elevenKey = process.env.ELEVENLABS_API_KEY;
       const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
-      if (elevenKey && baseUrl) {
+      const sarvamKey = process.env.SARVAM_API_KEY;
+      const elevenKey = process.env.ELEVENLABS_API_KEY;
+
+      if (sarvamKey && baseUrl) {
+        try {
+          const sarvamLang = gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
+          const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
+            method: 'POST',
+            headers: { 'api-subscription-key': sarvamKey, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              inputs: [replyText.slice(0, 500)],
+              target_language_code: sarvamLang,
+              speaker: process.env.SARVAM_SPEAKER || 'anushka',
+              model: 'bulbul:v2',
+            }),
+          });
+          if (ttsRes.ok) {
+            const data = (await ttsRes.json()) as { audios?: string[] };
+            if (data.audios?.[0]) {
+              const audioBuf = Buffer.from(data.audios[0], 'base64');
+              const audioId = crypto.randomUUID();
+              this.ttsCache.set(audioId, audioBuf);
+              speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
+            }
+          } else {
+            console.error('[Sarvam TTS] failed:', ttsRes.status, await ttsRes.text());
+          }
+        } catch (err) {
+          console.error('[Sarvam TTS] error:', err);
+        }
+      } else if (elevenKey && baseUrl) {
         try {
           const voiceId = process.env.ELEVENLABS_VOICE_ID || 'pNInz6obpgDQGcFmaJgB';
           const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {

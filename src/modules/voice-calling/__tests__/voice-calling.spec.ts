@@ -96,7 +96,7 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
 
     const turn = await aiEngine.processTurn({
       call,
-      utterance: 'Show me Dubai packages under 50k',
+      utterance: 'Show me Dubai packages for 5 days for 2 adults under 50k',
       history: [],
       contact: null,
     });

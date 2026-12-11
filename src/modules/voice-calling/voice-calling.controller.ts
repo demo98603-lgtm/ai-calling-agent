@@ -169,6 +169,7 @@ export class VoiceCallingController {
           const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
             method: 'POST',
             headers: { 'api-subscription-key': sarvamKey, 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(5000),
             body: JSON.stringify({
               inputs: [replyText.slice(0, 500)],
               target_language_code: sarvamLang,

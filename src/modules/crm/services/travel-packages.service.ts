@@ -432,8 +432,8 @@ export class TravelPackagesService {
         get('packagecode') ||
         `PKG-${destination.slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-4)}-${idx}`;
 
-      const existing = await this.pkgRepo.findOne({ where: { packageCode, deletedAt: IsNull() } });
-      if (existing) {
+      const existing = await this.pkgRepo.findOne({ where: { packageCode } });
+      if (existing && !existing.deletedAt) {
         skipped++;
         continue;
       }
@@ -448,7 +448,30 @@ export class TravelPackagesService {
       const itineraryRaw = get('itinerary');
 
       try {
-        const pkg = this.pkgRepo.create({
+        const pkg = existing
+          ? Object.assign(existing, {
+              name,
+              destination,
+              country: get('country') || null,
+              category: get('category') || 'Domestic Packages',
+              duration: get('duration') || `${nights} Nights / ${days} Days`,
+              days,
+              nights,
+              startingPrice,
+              pricePerPerson,
+              hotelCategory: get('hotelcategory') || null,
+              meals: get('meals') || null,
+              description: get('description') || null,
+              inclusions: inclusionsRaw ? inclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+              exclusions: exclusionsRaw ? exclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+              itinerary: itineraryRaw
+                ? itineraryRaw.split('|').map((s, i) => ({ day: i + 1, title: s.trim(), description: s.trim() }))
+                : [],
+              isActive: true,
+              deletedAt: null,
+              updatedAt: new Date(),
+            })
+          : this.pkgRepo.create({
           packageCode,
           name,
           destination,

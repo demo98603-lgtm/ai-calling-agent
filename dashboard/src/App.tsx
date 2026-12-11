@@ -47,6 +47,7 @@ const CrmDashboard = lazy(() => import('./pages/crm/CrmDashboard').then(m => ({ 
 const CrmInbox = lazy(() => import('./pages/crm/CrmInbox').then(m => ({ default: m.CrmInbox })));
 const CrmContacts = lazy(() => import('./pages/crm/CrmContacts').then(m => ({ default: m.CrmContacts })));
 const TravelPackages = lazy(() => import('./pages/crm/TravelPackages').then(m => ({ default: m.TravelPackages })));
+const VoiceCalling = lazy(() => import('./pages/crm/VoiceCalling').then(m => ({ default: m.VoiceCalling })));
 const TravelPackageDetail = lazy(() =>
   import('./pages/crm/TravelPackageDetail').then(m => ({ default: m.TravelPackageDetail })),
 );
@@ -273,6 +274,7 @@ function AppContent() {
                   <Route path="crm/inbox" element={<CrmInbox />} />
                   <Route path="crm/contacts" element={<CrmContacts />} />
                   <Route path="crm/packages" element={<TravelPackages />} />
+                  <Route path="crm/voice-calling" element={<VoiceCalling />} />
                   <Route path="crm/packages/:id" element={<TravelPackageDetail />} />
                   <Route path="crm/quotations" element={<CrmQuotations />} />
                   <Route path="crm/follow-ups" element={<CrmFollowUps />} />

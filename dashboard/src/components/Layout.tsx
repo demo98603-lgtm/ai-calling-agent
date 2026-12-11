@@ -67,6 +67,7 @@ const allNavItems = [
   { to: '/crm/inbox', icon: MessageSquare, key: 'crmInbox' as const, label: 'WhatsApp Inbox', group: 'MAIN MENU', adminOnly: false },
   { to: '/crm/contacts', icon: Users, key: 'crmContacts' as const, label: 'Contacts', group: 'MAIN MENU', adminOnly: false },
   { to: '/crm/packages', icon: Briefcase, key: 'crmPackages' as const, label: 'Packages', group: 'MAIN MENU', adminOnly: false },
+  { to: '/crm/voice-calling', icon: Briefcase, key: 'crmVoiceCalling' as const, label: 'AI Voice Calling', group: 'MAIN MENU', adminOnly: false },
   { to: '/crm/analytics', icon: BarChart3, key: 'crmAnalytics' as const, label: 'Analytics', group: 'MAIN MENU', adminOnly: false },
 
   { to: '/crm/follow-ups', icon: CalendarClock, key: 'crmFollowUps' as const, label: 'Follow-ups', group: 'OPERATIONS', adminOnly: false },

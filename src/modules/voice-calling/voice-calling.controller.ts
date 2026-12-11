@@ -1,0 +1,144 @@
+import { Body, Controller, Get, Headers, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
+import { ApiTags } from '@nestjs/swagger';
+import { VoiceCallingService } from './services/voice-calling.service';
+import type { VoiceProvider } from './entities/voice-call.entity';
+import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
+import { VoiceCampaign } from './entities/voice-campaign.entity';
+
+@ApiTags('Voice Calling')
+@Controller('voice')
+export class VoiceCallingController {
+  constructor(private readonly voiceService: VoiceCallingService) {}
+
+  @Get('health')
+  async health() {
+    const bolna = await this.voiceService.getProvider('bolna').healthCheck();
+    const twilio = await this.voiceService.getProvider('twilio').healthCheck();
+    const plivo = await this.voiceService.getProvider('plivo').healthCheck();
+    return { status: 'ok', providers: [bolna, twilio, plivo] };
+  }
+
+  @Get('overview')
+  async getOverview() {
+    return this.voiceService.getOverviewStats();
+  }
+
+  @Get('calls')
+  async listCalls(
+    @Query('status') status?: string,
+    @Query('direction') direction?: string,
+    @Query('search') search?: string,
+    @Query('take') take?: string,
+    @Query('skip') skip?: string,
+  ) {
+    return this.voiceService.listCalls({
+      status,
+      direction,
+      search,
+      take: take ? Number(take) : 50,
+      skip: skip ? Number(skip) : 0,
+    });
+  }
+
+  @Get('calls/:id')
+  async getCallDetails(@Param('id') id: string) {
+    return this.voiceService.getCallDetails(id);
+  }
+
+  @Post('calls/outbound')
+  async initiateOutbound(
+    @Body()
+    body: {
+      phoneNumber: string;
+      crmContactId?: string;
+      employeeId?: string;
+      campaignId?: string;
+      language?: 'en' | 'hi' | 'gu' | 'ar' | 'gu-en' | 'hi-en';
+      bypassHoursCheck?: boolean;
+    },
+  ) {
+    return this.voiceService.initiateOutboundCall(body);
+  }
+
+  @Post('calls/:id/utterance')
+  async processUtterance(@Param('id') id: string, @Body() body: { utterance: string; confidence?: number }) {
+    return this.voiceService.processCustomerUtterance(id, body.utterance, body.confidence);
+  }
+
+  @Post('calls/:id/complete')
+  async completeCall(
+    @Param('id') id: string,
+    @Body() body: { status?: 'completed' | 'missed' | 'failed' | 'transferred'; durationSeconds?: number; recordingUrl?: string },
+  ) {
+    return this.voiceService.completeCall(id, body);
+  }
+
+  @Post('calls/:id/whatsapp-share')
+  async shareOnWhatsApp(@Param('id') id: string, @Body() body: { packageId: string }) {
+    return this.voiceService.sharePackageOnWhatsApp(id, body.packageId);
+  }
+
+  @Post('calls/:id/transfer')
+  async transferCall(
+    @Param('id') id: string,
+    @Body() body: { targetEmployeeId: string; targetPhoneE164: string; reason?: string },
+  ) {
+    return this.voiceService.transferCall(id, body.targetEmployeeId, body.targetPhoneE164, body.reason);
+  }
+
+  @Get('settings')
+  async getSettings() {
+    return this.voiceService.getOrCreateSettings();
+  }
+
+  @Put('settings')
+  async updateSettings(@Body() body: Partial<VoiceAgentSettings>) {
+    return this.voiceService.updateSettings(body);
+  }
+
+  @Get('campaigns')
+  async listCampaigns() {
+    return this.voiceService.listCampaigns();
+  }
+
+  @Post('campaigns')
+  async createCampaign(@Body() body: Partial<VoiceCampaign>) {
+    return this.voiceService.createCampaign(body);
+  }
+
+  @Post('webhooks/:provider')
+  async handleProviderWebhook(
+    @Param('provider') providerName: VoiceProvider,
+    @Headers() headers: Record<string, string | string[] | undefined>,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const rawBody = JSON.stringify(body);
+    const provider = this.voiceService.getProvider(providerName);
+    if (!provider.verifyWebhookSignature(headers, rawBody)) {
+      throw new UnauthorizedException('Invalid webhook signature');
+    }
+
+    const eventId = String(body.event_id || body.CallSid || body.RequestUUID || `${providerName}-${Date.now()}`);
+    const eventType = String(body.event || body.CallStatus || body.Event || 'call.update');
+    const isNew = await this.voiceService.recordWebhookIdempotency(providerName, eventId, eventType, rawBody);
+    if (!isNew) {
+      return { ok: true, deduplicated: true };
+    }
+
+    const providerCallId = String(body.execution_id || body.call_id || body.CallSid || body.CallUUID || '');
+    const fromPhone = String(body.from || body.From || body.user_number || '');
+
+    if (eventType === 'call.started' || eventType === 'ringing' || eventType === 'in-progress') {
+      if (fromPhone && providerCallId) {
+        const call = await this.voiceService.handleInboundCall({
+          provider: providerName,
+          providerCallId,
+          fromPhone,
+        });
+        return { ok: true, callId: call.id };
+      }
+    }
+
+    return { ok: true, eventId };
+  }
+}

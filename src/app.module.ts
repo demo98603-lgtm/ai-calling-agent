@@ -41,6 +41,7 @@ import { ChatMediaModule } from './modules/chat-media/chat-media.module';
 import { AutomationModule } from './modules/automation/automation.module';
 import { AiModule } from './modules/ai/ai.module';
 import { CrmModule } from './modules/crm/crm.module';
+import { VoiceCallingModule } from './modules/voice-calling/voice-calling.module';
 import { TakeoverModule } from './modules/takeover/takeover.module';
 import { CatalogModule } from './modules/catalog/catalog.module';
 import { HooksModule } from './core/hooks';
@@ -170,6 +171,7 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
             __dirname + '/modules/automation/**/*.entity{.ts,.js}',
             __dirname + '/modules/ai/**/*.entity{.ts,.js}',
             __dirname + '/modules/crm/**/*.entity{.ts,.js}',
+            __dirname + '/modules/voice-calling/**/*.entity{.ts,.js}',
           ],
           migrations: [__dirname + '/database/migrations/*{.ts,.js}'],
           logging: configService.get<boolean>('dataDatabase.logging', false),
@@ -319,6 +321,7 @@ if (dashboardServingEnabled && dashboardBuildPresent) {
     AutomationModule, // single-message autoreply rules, evaluated on the inbound dispatch
     AiModule,
     CrmModule, // Universal AI Auto-Reply System with Google Gemini AI
+    VoiceCallingModule,
     TakeoverModule, // adopts sessions whose holder's lease lapsed (crashed peer / recreated node)
     CatalogModule, // Phase 3: Catalog API (WhatsApp Business)
     PluginsApiModule, // Phase 5: Plugins API

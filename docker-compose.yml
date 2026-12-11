@@ -58,6 +58,8 @@ services:
       context: .
       dockerfile: Dockerfile
     container_name: openwa-api
+    env_file:
+      - .env
     restart: unless-stopped
     # Give the ordered teardown room to finish before Docker SIGKILLs the container, which would cut
     # Chromium, the usage flush and the database close short. Bounded stages in order: drain 3s

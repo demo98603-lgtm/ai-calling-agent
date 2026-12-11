@@ -46,7 +46,7 @@ COPY scripts/postinstall.js ./scripts/
 # This stage only builds dist/ and the dashboard SPA and never launches a browser; the production
 # stage downloads Chrome explicitly. Skip the Puppeteer postinstall download so @puppeteer/browsers 3
 # does not try to extract a zip here, where no archiver is installed.
-RUN PUPPETEER_SKIP_DOWNLOAD=true npm ci --include=dev
+RUN PUPPETEER_SKIP_DOWNLOAD=true npm install --include=dev
 
 # Copy source code
 COPY . .
@@ -215,7 +215,7 @@ COPY scripts/postinstall.js scripts/atomic-write.js scripts/patch-wwebjs-newslet
 # others) stay: they are generic names that a later dependency may come to share. The removal has
 # a line of its own, ahead of the cache clean that docs/10 quotes, and
 # scripts/smoke-test-engine-libs.sh checks the built image on each architecture.
-RUN npm ci --omit=dev --ignore-scripts \
+RUN npm install --omit=dev --ignore-scripts \
     && node scripts/patch-wwebjs-newsletter-preview.js \
     && node scripts/patch-wwebjs-status.js \
     && node scripts/patch-wwebjs-ready-sync.js \

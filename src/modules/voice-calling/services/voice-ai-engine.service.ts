@@ -1,0 +1,312 @@
+import { Injectable, Optional } from '@nestjs/common';
+import { TravelPackagesService } from '../../crm/services/travel-packages.service';
+import { GeminiService } from '../../ai/services/gemini.service';
+import { AiSettingsService } from '../../ai/services/ai-settings.service';
+import { TravelPackage } from '../../crm/entities/travel-package.entity';
+import { ConversationStage, SupportedVoiceLanguage, VoiceCall } from '../entities/voice-call.entity';
+import { VoiceCallTranscript } from '../entities/voice-call-transcript.entity';
+import { CrmContact } from '../../crm/entities/crm-contact.entity';
+
+export interface VoiceTurnInput {
+  call: VoiceCall;
+  utterance: string;
+  history: VoiceCallTranscript[];
+  contact?: CrmContact | null;
+}
+
+export interface VoiceTurnOutput {
+  replyText: string;
+  detectedLanguage: SupportedVoiceLanguage;
+  nextStage: ConversationStage;
+  extractedRequirements: Record<string, unknown>;
+  recommendedPackages: TravelPackage[];
+  selectedPackageId?: string | null;
+  shouldTransferToHuman: boolean;
+  transferReason?: string;
+  offerWhatsAppShare: boolean;
+}
+
+@Injectable()
+export class VoiceAiEngineService {
+  constructor(
+    private readonly packagesService: TravelPackagesService,
+    @Optional() private readonly geminiService?: GeminiService,
+    @Optional() private readonly aiSettingsService?: AiSettingsService,
+  ) {}
+
+  detectLanguage(text: string, fallback: SupportedVoiceLanguage = 'en'): SupportedVoiceLanguage {
+    const t = text.trim();
+    if (!t) return fallback;
+    // Arabic script
+    if (/[\u0600-\u06FF]/.test(t)) return 'ar';
+    // Gujarati script
+    if (/[\u0A80-\u0AFF]/.test(t)) {
+      return /[a-zA-Z]{3,}/.test(t) ? 'gu-en' : 'gu';
+    }
+    // Devanagari (Hindi) script
+    if (/[\u0900-\u097F]/.test(t)) {
+      return /[a-zA-Z]{3,}/.test(t) ? 'hi-en' : 'hi';
+    }
+    // Romanized Gujarati / Hindi cues
+    const lower = t.toLowerCase();
+    if (/\b(kem cho|maja ma|ketla|tamare|amare|bhai|chhe|su|kyare)\b/.test(lower)) return 'gu-en';
+    if (/\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek)\b/.test(lower)) return 'hi-en';
+    return fallback === 'gu' || fallback === 'hi' || fallback === 'ar' ? fallback : 'en';
+  }
+
+  detectHandoverTrigger(text: string): { trigger: boolean; reason?: string } {
+    const lower = text.toLowerCase();
+    if (
+      /\b(human|agent|representative|manager|executive|person|talk to someone|transfer|insaan|vyakti)\b/.test(lower)
+    ) {
+      return { trigger: true, reason: 'Customer requested a human travel executive' };
+    }
+    if (/\b(discount|special price|negotiate|custom quote|corporate|visa issue|complaint|angry|bad)\b/.test(lower)) {
+      return { trigger: true, reason: 'Special pricing approval or complex/escalated request' };
+    }
+    return { trigger: false };
+  }
+
+  extractRequirementsFromText(
+    text: string,
+    existing: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const updated = { ...existing };
+    const lower = text.toLowerCase();
+
+    const destMatch = lower.match(
+      /\b(dubai|singapore|kashmir|europe|bali|thailand|maldives|goa|kerala|manali|shimla|switzerland|paris|london|abu dhabi)\b/i,
+    );
+    if (destMatch) {
+      updated.destination = destMatch[1].charAt(0).toUpperCase() + destMatch[1].slice(1).toLowerCase();
+    }
+
+    const budgetMatch = lower.match(/(?:under|budget|around|rs\.?|inr|₹)\s*(\d[\d,]*)\s*(k|lakh|lakhs)?/i);
+    if (budgetMatch) {
+      let amount = Number(budgetMatch[1].replace(/,/g, ''));
+      const unit = (budgetMatch[2] || '').toLowerCase();
+      if (unit === 'k') amount *= 1000;
+      if (unit.startsWith('lakh')) amount *= 100000;
+      if (Number.isFinite(amount) && amount > 0) updated.budget = amount;
+    }
+
+    const peopleMatch = lower.match(/(\d+)\s*(?:people|persons|adults|members|pax|log)/i);
+    if (peopleMatch) updated.adults = Number(peopleMatch[1]);
+
+    const daysMatch = lower.match(/(\d+)\s*(?:days|day|nights|night|din)/i);
+    if (daysMatch) updated.days = Number(daysMatch[1]);
+
+    if (/\b(honeymoon|couple)\b/i.test(lower)) updated.tripType = 'Honeymoon Packages';
+    else if (/\b(family)\b/i.test(lower)) updated.tripType = 'Family Packages';
+    else if (/\b(group)\b/i.test(lower)) updated.tripType = 'Group Tours';
+
+    return updated;
+  }
+
+  async searchMatchingPackages(reqs: Record<string, unknown>): Promise<TravelPackage[]> {
+    const destination = typeof reqs.destination === 'string' ? reqs.destination : undefined;
+    const category = typeof reqs.tripType === 'string' ? reqs.tripType : undefined;
+    const maxBudget = typeof reqs.budget === 'number' ? reqs.budget : undefined;
+
+    const { items } = await this.packagesService.list({
+      activeOnly: true,
+      destination,
+      category,
+      maxBudget,
+      take: 5,
+    });
+
+    if (items.length > 0) return items;
+
+    // Fallback: broaden search without budget/category if no exact match
+    if (destination) {
+      const broader = await this.packagesService.list({ activeOnly: true, search: destination, take: 5 });
+      if (broader.items.length > 0) return broader.items;
+    }
+
+    const featured = await this.packagesService.list({ activeOnly: true, take: 3 });
+    return featured.items;
+  }
+
+  async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
+    const { call, utterance, history, contact } = input;
+    const detectedLanguage = this.detectLanguage(utterance, call.language);
+    const handover = this.detectHandoverTrigger(utterance);
+
+    const mergedReqs = this.extractRequirementsFromText(utterance, {
+      ...(call.extractedRequirements || {}),
+      ...(contact?.destination ? { destination: contact.destination } : {}),
+      ...(contact?.budget ? { budget: contact.budget } : {}),
+      ...(contact?.adults ? { adults: contact.adults } : {}),
+    });
+
+    const packages = await this.searchMatchingPackages(mergedReqs);
+
+    if (handover.trigger) {
+      return {
+        replyText:
+          'Certainly, I am transferring you to our senior travel executive right away and sharing your details so you do not have to repeat anything.',
+        detectedLanguage,
+        nextStage: 'handover',
+        extractedRequirements: mergedReqs,
+        recommendedPackages: packages,
+        selectedPackageId: call.selectedPackageId,
+        shouldTransferToHuman: true,
+        transferReason: handover.reason,
+        offerWhatsAppShare: false,
+      };
+    }
+
+    const nextStage = this.determineNextStage(call.conversationStage, mergedReqs, packages);
+    const offerWhatsAppShare = /\b(whatsapp|send|share|details|itinerary|quote|quotation)\b/i.test(utterance);
+
+    // Try Gemini if configured
+    const apiKey = await this.resolveGeminiApiKey();
+    const gemini = this.geminiService as unknown as { generateReply?: (opts: unknown) => Promise<{ text?: string }> } | undefined;
+    if (apiKey && gemini?.generateReply) {
+      try {
+        const systemPrompt = this.buildSystemPrompt(detectedLanguage, nextStage, mergedReqs, packages, contact);
+        const geminiRes = await gemini.generateReply({
+          apiKey,
+          systemPrompt,
+          history: history.slice(-10).map((h) => ({
+            role: h.speaker === 'customer' ? 'user' : 'model',
+            text: h.text,
+          })),
+          message: utterance,
+          temperature: 0.5,
+          maxTokens: 220,
+          timeoutMs: 6000,
+        });
+        if (geminiRes.text?.trim()) {
+          return {
+            replyText: geminiRes.text.trim(),
+            detectedLanguage,
+            nextStage,
+            extractedRequirements: mergedReqs,
+            recommendedPackages: packages,
+            selectedPackageId: packages[0]?.id || call.selectedPackageId,
+            shouldTransferToHuman: false,
+            offerWhatsAppShare,
+          };
+        }
+      } catch {
+        // Fall through to deterministic grounded response
+      }
+    }
+
+    const replyText = this.buildDeterministicReply(detectedLanguage, mergedReqs, packages, offerWhatsAppShare);
+    return {
+      replyText,
+      detectedLanguage,
+      nextStage,
+      extractedRequirements: mergedReqs,
+      recommendedPackages: packages,
+      selectedPackageId: packages[0]?.id || call.selectedPackageId,
+      shouldTransferToHuman: false,
+      offerWhatsAppShare,
+    };
+  }
+
+  async generateCallSummary(call: VoiceCall, transcripts: VoiceCallTranscript[]): Promise<string> {
+    if (transcripts.length === 0) {
+      return `Call ${call.direction} (${call.status}) with ${call.customerName || call.phoneNumber}. Duration: ${call.durationSeconds}s.`;
+    }
+
+    const apiKey = await this.resolveGeminiApiKey();
+    const gemini = this.geminiService as unknown as { generateReply?: (opts: unknown) => Promise<{ text?: string }> } | undefined;
+    if (apiKey && gemini?.generateReply) {
+      try {
+        const convo = transcripts.map((t) => `${t.speaker.toUpperCase()}: ${t.text}`).join('\n');
+        const res = await gemini.generateReply({
+          apiKey,
+          systemPrompt:
+            'Summarize this travel sales call in 3-4 concise bullet points: customer intent, travel requirements, packages discussed, and next action.',
+          message: convo,
+          temperature: 0.3,
+          maxTokens: 200,
+          timeoutMs: 6000,
+        });
+        if (res.text?.trim()) return res.text.trim();
+      } catch {
+        // Fallback below
+      }
+    }
+
+    const reqs = JSON.stringify(call.extractedRequirements || {});
+    return `Call (${call.direction}, ${call.status}, ${call.durationSeconds}s) with ${call.customerName || call.phoneNumber}. Language: ${call.language}. Requirements: ${reqs}.`;
+  }
+
+  private async resolveGeminiApiKey(): Promise<string> {
+    if (process.env.GEMINI_API_KEY) return process.env.GEMINI_API_KEY;
+    try {
+      const svc = this.aiSettingsService as unknown as { getSettings?: () => Promise<{ geminiApiKey?: string }> } | undefined;
+      const settings = await svc?.getSettings?.();
+      return settings?.geminiApiKey || '';
+    } catch {
+      return '';
+    }
+  }
+
+  private determineNextStage(
+    current: ConversationStage,
+    reqs: Record<string, unknown>,
+    packages: TravelPackage[],
+  ): ConversationStage {
+    if (!reqs.destination) return 'requirements';
+    if (!reqs.budget) return 'budget';
+    if (packages.length > 0 && (current === 'greeting' || current === 'requirements' || current === 'budget')) {
+      return 'package_explain';
+    }
+    return current === 'greeting' ? 'purpose' : current;
+  }
+
+  private buildSystemPrompt(
+    lang: SupportedVoiceLanguage,
+    stage: ConversationStage,
+    reqs: Record<string, unknown>,
+    packages: TravelPackage[],
+    contact?: CrmContact | null,
+  ): string {
+    const pkgContext = packages
+      .map(
+        (p) =>
+          `- ${p.name} (${p.packageCode}): ${p.destination}, ${p.duration}, Price: ${p.currency} ${p.pricePerPerson}/person (Starting ${p.startingPrice}), Hotel: ${p.hotelCategory || 'Standard'}`,
+      )
+      .join('\n');
+
+    return [
+      'You are Aarav, an AI travel sales executive for Jainam Tours & Travellers.',
+      'Always identify as an AI assistant if asked; never impersonate a human.',
+      `Respond naturally and concisely (2-3 short sentences max, suitable for voice) in language: ${lang}.`,
+      `Current stage: ${stage}.`,
+      `Known CRM customer: ${contact ? `${contact.name} (${contact.leadStatus})` : 'New caller'}.`,
+      `Collected requirements: ${JSON.stringify(reqs)}.`,
+      'ONLY quote packages from this verified database list (never invent prices or packages):',
+      pkgContext || 'No exact package match found; offer to check with a human executive or suggest alternatives.',
+      'Ask only one missing question at a time.',
+    ].join('\n');
+  }
+
+  private buildDeterministicReply(
+    lang: SupportedVoiceLanguage,
+    reqs: Record<string, unknown>,
+    packages: TravelPackage[],
+    offerWhatsApp: boolean,
+  ): string {
+    if (offerWhatsApp && packages.length > 0) {
+      return `I can send the ${packages[0].name} details and itinerary to your WhatsApp right now. Shall I go ahead and share it?`;
+    }
+    if (packages.length > 0 && reqs.destination) {
+      const p = packages[0];
+      return `We have ${p.name} for ${p.destination}, ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. Would you like me to share the full itinerary on WhatsApp or check another budget?`;
+    }
+    if (lang === 'gu' || lang === 'gu-en') {
+      return 'Namaste! Jainam Tours & Travellers ma tamaru swagat chhe. Tamne kya destination ni trip plan karvi chhe?';
+    }
+    if (lang === 'hi' || lang === 'hi-en') {
+      return 'Namaste! Jainam Tours & Travellers mein aapka swagat hai. Aap kis destination ke liye travel package dekh rahe hain?';
+    }
+    return 'Thank you for calling Jainam Tours & Travellers. Which destination and travel dates are you looking for?';
+  }
+}

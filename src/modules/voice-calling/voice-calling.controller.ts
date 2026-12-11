@@ -183,6 +183,7 @@ export class VoiceCallingController {
               const audioBuf = Buffer.from(data.audios[0], 'base64');
               const audioId = crypto.randomUUID();
               this.ttsCache.set(audioId, audioBuf);
+              setTimeout(() => this.ttsCache.delete(audioId), 5 * 60 * 1000).unref();
               speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
             }
           } else {
@@ -207,6 +208,7 @@ export class VoiceCallingController {
             const audioBuf = Buffer.from(await ttsRes.arrayBuffer());
             const audioId = crypto.randomUUID();
             this.ttsCache.set(audioId, audioBuf);
+            setTimeout(() => this.ttsCache.delete(audioId), 5 * 60 * 1000).unref();
             speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
           } else {
             console.error('[ElevenLabs TTS] failed:', ttsRes.status, await ttsRes.text());

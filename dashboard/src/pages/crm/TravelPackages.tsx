@@ -228,7 +228,8 @@ export function TravelPackages() {
                     alert(`Imported: ${data.imported}, Skipped: ${data.skipped}`);
                     window.location.reload();
                   } else {
-                    alert('CSV import failed');
+                    const errData = await res.json().catch(() => ({}));
+                    alert(`CSV import failed: ${errData.message || res.statusText}`);
                   }
                 }}
               />

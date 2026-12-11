@@ -447,29 +447,36 @@ export class TravelPackagesService {
       const exclusionsRaw = get('exclusions');
       const itineraryRaw = get('itinerary');
 
-      const pkg = this.pkgRepo.create({
-        packageCode,
-        name,
-        destination,
-        country: get('country') || null,
-        category: get('category') || 'Domestic Packages',
-        duration: get('duration') || `${nights} Nights / ${days} Days`,
-        days,
-        nights,
-        startingPrice,
-        pricePerPerson,
-        hotelCategory: get('hotelcategory') || null,
-        meals: get('meals') || null,
-        description: get('description') || null,
-        inclusions: inclusionsRaw ? inclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
-        exclusions: exclusionsRaw ? exclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
-        itinerary: itineraryRaw
-          ? itineraryRaw.split('|').map((s, i) => ({ day: i + 1, title: s.trim(), description: s.trim() }))
-          : [],
-        isActive: true,
-      });
-      await this.pkgRepo.save(pkg);
-      imported++;
+      try {
+        const pkg = this.pkgRepo.create({
+          packageCode,
+          name,
+          destination,
+          country: get('country') || null,
+          category: get('category') || 'Domestic Packages',
+          duration: get('duration') || `${nights} Nights / ${days} Days`,
+          days,
+          nights,
+          startingPrice,
+          pricePerPerson,
+          hotelCategory: get('hotelcategory') || null,
+          meals: get('meals') || null,
+          description: get('description') || null,
+          inclusions: inclusionsRaw ? inclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+          exclusions: exclusionsRaw ? exclusionsRaw.split('|').map(s => s.trim()).filter(Boolean) : [],
+          itinerary: itineraryRaw
+            ? itineraryRaw.split('|').map((s, i) => ({ day: i + 1, title: s.trim(), description: s.trim() }))
+            : [],
+          isActive: true,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        await this.pkgRepo.save(pkg);
+        imported++;
+      } catch (err) {
+        skipped++;
+        errors.push(`Row ${idx + 1}: ${err instanceof Error ? err.message : 'Save failed'}`);
+      }
     }
 
     return { imported, skipped, errors };

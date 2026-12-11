@@ -135,9 +135,9 @@ export class VoiceCall {
   @Column({ type: 'text', nullable: true })
   transferReason?: string | null;
 
-  @CreateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  createdAt!: Date;
+  @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  createdAt?: Date | null;
 
-  @UpdateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  updatedAt!: Date;
+  @UpdateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  updatedAt?: Date | null;
 }

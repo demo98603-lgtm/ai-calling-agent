@@ -43,9 +43,9 @@ export class VoiceCampaign {
   @Column({ type: 'varchar', length: 36, nullable: true })
   createdById?: string | null;
 
-  @CreateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  createdAt!: Date;
+  @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  createdAt?: Date | null;
 
-  @UpdateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  updatedAt!: Date;
+  @UpdateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  updatedAt?: Date | null;
 }

@@ -29,6 +29,6 @@ export class VoiceCallTranscript {
   @Column({ type: 'int', default: 0 })
   timestampMs!: number;
 
-  @CreateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  createdAt!: Date;
+  @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  createdAt?: Date | null;
 }

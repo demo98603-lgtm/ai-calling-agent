@@ -20,6 +20,6 @@ export class VoiceWebhookLog {
   @Column({ type: 'varchar', length: 64, nullable: true })
   payloadHash?: string | null;
 
-  @CreateDateColumn({ type: dateColumnType(), transformer: DateTransformer })
-  processedAt!: Date;
+  @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  processedAt?: Date | null;
 }

@@ -306,6 +306,12 @@ export class CrmController {
     return this.packagesService.findById(id, trackView === 'true');
   }
 
+  @Post('packages/bulk-action')
+  @ApiOperation({ summary: 'Bulk activate, deactivate, or delete travel packages' })
+  bulkPackagesAction(@Body() body: { ids: string[]; action: 'activate' | 'deactivate' | 'delete' }) {
+    return this.packagesService.bulkAction(body?.ids || [], body?.action || 'activate');
+  }
+
   @Post('packages/import-csv')
   @ApiOperation({ summary: 'Bulk import travel packages from CSV' })
   importPackagesCsv(@Body() body: { csv: string }) {

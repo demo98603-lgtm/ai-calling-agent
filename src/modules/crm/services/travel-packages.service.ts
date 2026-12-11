@@ -1,6 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { IsNull, Repository } from 'typeorm';
+import { IsNull, In, Repository } from 'typeorm';
 import { TravelPackage } from '../entities/travel-package.entity';
 import { CreateTravelPackageDto, UpdateTravelPackageDto } from '../dto/crm.dto';
 
@@ -473,5 +473,19 @@ export class TravelPackagesService {
     }
 
     return { imported, skipped, errors };
+  }
+
+  async bulkAction(ids: string[], action: 'activate' | 'deactivate' | 'delete'): Promise<{ affected: number }> {
+    if (!Array.isArray(ids) || ids.length === 0) return { affected: 0 };
+    if (action === 'activate') {
+      const res = await this.pkgRepo.update({ id: In(ids), deletedAt: IsNull() }, { isActive: true });
+      return { affected: res.affected || 0 };
+    }
+    if (action === 'deactivate') {
+      const res = await this.pkgRepo.update({ id: In(ids), deletedAt: IsNull() }, { isActive: false });
+      return { affected: res.affected || 0 };
+    }
+    const res = await this.pkgRepo.update({ id: In(ids), deletedAt: IsNull() }, { deletedAt: new Date(), isActive: false });
+    return { affected: res.affected || 0 };
   }
 }

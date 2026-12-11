@@ -29,6 +29,7 @@ export function TravelPackages() {
   const [category, setCategory] = useState('all');
   const [search, setSearch] = useState('');
   const [showModal, setShowModal] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [editing, setEditing] = useState<TravelPackage | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<TravelPackage | null>(null);
   const [modalTab, setModalTab] = useState<'basic' | 'durations' | 'itinerary'>('basic');
@@ -278,9 +279,78 @@ export function TravelPackages() {
           No travel packages found. Click <strong>Create Package</strong> to add your first package.
         </div>
       ) : (
-        <div className="crm-package-grid">
-          {packages.map(pkg => (
-            <div key={pkg.id} className="crm-card" style={{ padding: 0, overflow: 'hidden' }}>
+        <>
+          <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 12, padding: '8px 12px', background: '#f8fafc', borderRadius: 8, border: '1px solid #e2e8f0' }}>
+            <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', margin: 0 }}>
+              <input
+                type="checkbox"
+                checked={packages.length > 0 && selectedIds.length === packages.length}
+                onChange={e => setSelectedIds(e.target.checked ? packages.map(p => p.id) : [])}
+              />
+              Select All ({selectedIds.length}/{packages.length})
+            </label>
+            {selectedIds.length > 0 && (
+              <>
+                <button
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    await fetch('/api/crm/packages/bulk-action', {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+                      body: JSON.stringify({ ids: selectedIds, action: 'activate' }),
+                    });
+                    window.location.reload();
+                  }}
+                >
+                  Activate ({selectedIds.length})
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  onClick={async () => {
+                    await fetch('/api/crm/packages/bulk-action', {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+                      body: JSON.stringify({ ids: selectedIds, action: 'deactivate' }),
+                    });
+                    window.location.reload();
+                  }}
+                >
+                  Deactivate ({selectedIds.length})
+                </button>
+                <button
+                  className="btn btn-secondary"
+                  style={{ color: '#dc2626' }}
+                  onClick={async () => {
+                    if (!confirm(`Delete ${selectedIds.length} selected package(s)?`)) return;
+                    await fetch('/api/crm/packages/bulk-action', {
+                      method: 'POST',
+                      credentials: 'include',
+                      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+                      body: JSON.stringify({ ids: selectedIds, action: 'delete' }),
+                    });
+                    window.location.reload();
+                  }}
+                >
+                  Delete ({selectedIds.length})
+                </button>
+              </>
+            )}
+          </div>
+          <div className="crm-package-grid">
+            {packages.map(pkg => (
+              <div key={pkg.id} className="crm-card" style={{ padding: 0, overflow: 'hidden', position: 'relative' }}>
+                <input
+                  type="checkbox"
+                  checked={selectedIds.includes(pkg.id)}
+                  onChange={e =>
+                    setSelectedIds(prev =>
+                      e.target.checked ? [...prev, pkg.id] : prev.filter(id => id !== pkg.id),
+                    )
+                  }
+                  style={{ position: 'absolute', top: 10, left: 10, zIndex: 5, width: 18, height: 18, cursor: 'pointer' }}
+                />
               <div
                 style={{
                   height: 112,
@@ -374,6 +444,7 @@ export function TravelPackages() {
             </div>
           ))}
         </div>
+        </>
       )}
 
       {showModal &&

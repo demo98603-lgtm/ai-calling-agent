@@ -1105,20 +1105,27 @@ Transcript:
 ${transcriptText}`;
 
     try {
-      const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: { responseMimeType: 'application/json' },
-          }),
-        },
-      );
-      if (!res.ok) {
-        throw new Error(`Gemini HTTP ${res.status}`);
+      const models = Array.from(
+        new Set([process.env.GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'].filter(Boolean)),
+      ) as string[];
+      let res: globalThis.Response | null = null;
+      for (const model of models) {
+        const attempt = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              contents: [{ parts: [{ text: prompt }] }],
+              generationConfig: { responseMimeType: 'application/json' },
+            }),
+          },
+        );
+        res = attempt;
+        if (attempt.ok || attempt.status !== 404) break;
+      }
+      if (!res || !res.ok) {
+        throw new Error(`Gemini HTTP ${res?.status ?? 'error'}`);
       }
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;

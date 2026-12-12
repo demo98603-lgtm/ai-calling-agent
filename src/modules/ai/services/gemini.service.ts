@@ -29,6 +29,7 @@ export interface GeminiResponse {
 export class GeminiService {
   private readonly logger = createLogger('GeminiService');
   private availableModelsCache = new Map<string, { models: string[]; expiresAt: number }>();
+  private lastWorkingRoute = new Map<string, { apiVersion: string; model: string }>();
 
   /**
    * Discovers which models supporting generateContent are active for this API key.
@@ -113,9 +114,17 @@ export class GeminiService {
         ? 'gemini-2.0-flash'
         : rawRequested;
 
-    const dynamicModels = await this.getSupportedModels(apiKey);
+    const cachedWorking = this.lastWorkingRoute.get(apiKey);
+    const dynamicModels = cachedWorking ? [] : await this.getSupportedModels(apiKey);
     const candidateModels = Array.from(
-      new Set([primaryModel, ...dynamicModels, 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro']),
+      new Set([
+        ...(cachedWorking ? [cachedWorking.model] : []),
+        primaryModel,
+        ...dynamicModels,
+        'gemini-2.5-flash',
+        'gemini-2.0-flash',
+        'gemini-1.5-flash',
+      ]),
     ).filter(m => m !== 'gemini-1.5-flash-8b');
 
     const temperature =
@@ -177,7 +186,9 @@ export class GeminiService {
     }
 
     let lastError: Error | null = null;
-    const apiVersions = ['v1beta', 'v1'];
+    const apiVersions = cachedWorking
+      ? [cachedWorking.apiVersion, ...['v1beta', 'v1'].filter(v => v !== cachedWorking.apiVersion)]
+      : ['v1beta', 'v1'];
 
     for (const model of candidateModels) {
       for (const apiVersion of apiVersions) {
@@ -251,6 +262,7 @@ export class GeminiService {
             throw new Error('Gemini API returned empty response');
           }
 
+          this.lastWorkingRoute.set(apiKey, { apiVersion, model });
           return {
             text,
             tokensUsed,

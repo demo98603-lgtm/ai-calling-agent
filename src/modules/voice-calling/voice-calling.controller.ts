@@ -1,5 +1,5 @@
-import { Body, Controller, Get, Headers, Param, Post, Put, Query, Res, UnauthorizedException } from '@nestjs/common';
-import type { Response } from 'express';
+import { Body, Controller, Get, Headers, Param, Post, Put, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
+import type { Request, Response } from 'express';
 import * as crypto from 'crypto';
 import { ApiTags } from '@nestjs/swagger';
 import { Public, RequireRole } from '../auth/decorators/auth.decorators';
@@ -14,10 +14,70 @@ import { GeminiService } from '../ai/services/gemini.service';
 @Controller('voice')
 export class VoiceCallingController {
   private readonly ttsCache = new Map<string, Buffer>();
+  private readonly staticPromptIds = new Map<string, string>();
+  private readonly recentTwimlCache = new Map<string, { twiml: string; expiresAt: number }>();
+
   constructor(
     private readonly voiceService: VoiceCallingService,
     private readonly geminiService: GeminiService,
   ) {}
+
+  private async synthesizeSarvamTts(opts: {
+    text: string;
+    sarvamKey: string;
+    languageCode: string;
+    speaker: string;
+    pace: number;
+    baseUrl: string;
+    staticKey?: string;
+  }): Promise<{ playUrl: string | null; ttsMs: number; fallbackReason?: string }> {
+    if (opts.staticKey) {
+      const cachedId = this.staticPromptIds.get(opts.staticKey);
+      if (cachedId && this.ttsCache.has(cachedId)) {
+        return { playUrl: `${opts.baseUrl}/api/voice/tts/${cachedId}`, ttsMs: 0 };
+      }
+    }
+
+    const start = Date.now();
+    let lastErr = '';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
+          method: 'POST',
+          headers: { 'api-subscription-key': opts.sarvamKey, 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(4500),
+          body: JSON.stringify({
+            inputs: [opts.text.slice(0, 500)],
+            target_language_code: opts.languageCode,
+            speaker: opts.speaker,
+            pace: opts.pace,
+            speech_sample_rate: 8000,
+            model: 'bulbul:v3',
+          }),
+        });
+        if (ttsRes.ok) {
+          const data = (await ttsRes.json()) as { audios?: string[] };
+          if (data.audios?.[0]) {
+            const audioBuf = Buffer.from(data.audios[0], 'base64');
+            const audioId = crypto.randomUUID();
+            this.ttsCache.set(audioId, audioBuf);
+            if (opts.staticKey) {
+              this.staticPromptIds.set(opts.staticKey, audioId);
+            } else {
+              setTimeout(() => this.ttsCache.delete(audioId), 5 * 60 * 1000).unref();
+            }
+            return { playUrl: `${opts.baseUrl}/api/voice/tts/${audioId}`, ttsMs: Date.now() - start };
+          }
+          lastErr = 'sarvam_empty_audio';
+        } else {
+          lastErr = `sarvam_http_${ttsRes.status}`;
+        }
+      } catch (err) {
+        lastErr = (err as Error).name === 'TimeoutError' ? 'sarvam_timeout' : 'sarvam_network_error';
+      }
+    }
+    return { playUrl: null, ttsMs: Date.now() - start, fallbackReason: lastErr || 'sarvam_failed' };
+  }
 
   @Public()
   @Get('tts/:id')
@@ -369,6 +429,7 @@ export class VoiceCallingController {
     @Param('provider') providerName: VoiceProvider,
     @Headers() headers: Record<string, string | string[] | undefined>,
     @Body() body: Record<string, unknown>,
+    @Req() req: Request,
     @Res() res: Response,
   ) {
     const rawBody = JSON.stringify(body);
@@ -378,26 +439,43 @@ export class VoiceCallingController {
     }
 
     if (providerName === 'twilio') {
+      const turnStart = Date.now();
       const callSid = String(body.CallSid || '');
       const speech = String(body.SpeechResult || '').trim();
       const twilioStatus = String(body.CallStatus || '').toLowerCase();
+      const isStatusCallback = String(req?.query?.callback || '') === 'status';
 
-      // Handle Twilio terminal StatusCallback webhooks cleanly without playing TwiML
-      if (!speech && callSid && ['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(twilioStatus)) {
-        const dur = Number(body.CallDuration || body.Duration || 0) || undefined;
-        await this.voiceService.handleTwilioTerminalCallback?.(callSid, twilioStatus, dur);
+      // Handle Twilio StatusCallback webhooks cleanly without generating or playing TwiML
+      if (isStatusCallback || (!speech && callSid && ['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(twilioStatus))) {
+        if (callSid && ['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(twilioStatus)) {
+          const dur = Number(body.CallDuration || body.Duration || 0) || undefined;
+          await this.voiceService.handleTwilioTerminalCallback?.(callSid, twilioStatus, dur);
+        }
         return res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response/>');
+      }
+
+      // Deduplicate webhook retries for identical (callSid, speech) within 10s
+      const dedupKey = callSid ? `${callSid}:${speech || '__greeting__'}` : '';
+      if (dedupKey) {
+        const cached = this.recentTwimlCache.get(dedupKey);
+        if (cached && cached.expiresAt > Date.now()) {
+          console.log(JSON.stringify({ event: 'VoiceLatency', callSid, deduplicated: true, totalMs: Date.now() - turnStart }));
+          return res.status(200).type('text/xml').send(cached.twiml);
+        }
       }
 
       const settings = await this.voiceService.getOrCreateSettings();
       const extra = (settings.extraConfig || {}) as Record<string, any>;
       const sarvamSpeaker = (extra.sarvamSpeaker as string) || process.env.SARVAM_SPEAKER || 'priya';
+      const pace = Math.min(2.0, Math.max(0.5, Number(settings.speakingSpeed ?? 1.0) || 1.0));
       const isJarvis =
         extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings.agentName || '');
       const greetingsMap = (extra.greetings || {}) as Record<string, string>;
       let replyText = settings.greetingMessage;
-
       let gatherLang = 'en-IN';
+      let turnNumber = 0;
+      let geminiMs = 0;
+
       if (speech && callSid) {
         const fromPhone = String(body.From || body.To || '');
         const call = await this.voiceService.handleInboundCall({
@@ -407,6 +485,8 @@ export class VoiceCallingController {
         });
         const result = await this.voiceService.processCustomerUtterance(call.id, speech);
         replyText = result.turn.replyText;
+        turnNumber = result.turnNumber || 1;
+        geminiMs = result.turn.geminiMs || 0;
         const lang = result.turn.detectedLanguage;
         if (lang === 'gu' || lang === 'gu-en') gatherLang = 'gu-IN';
         else if (lang === 'hi' || lang === 'hi-en') gatherLang = 'hi-IN';
@@ -418,82 +498,100 @@ export class VoiceCallingController {
       }
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
-      const sayLang = gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
-      let speakTag = `<Say voice="Polly.Kajal-Neural" language="${sayLang}">${safeText}</Say>`;
-
       const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
       const sarvamKey = process.env.SARVAM_API_KEY;
-      const elevenKey = process.env.ELEVENLABS_API_KEY;
+      const sarvamLang = gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
 
-      if (sarvamKey && baseUrl) {
-        try {
-          const sarvamLang = gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
-          const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
-            method: 'POST',
-            headers: { 'api-subscription-key': sarvamKey, 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(8000),
-            body: JSON.stringify({
-              inputs: [replyText.slice(0, 500)],
-              target_language_code: sarvamLang,
-              speaker: sarvamSpeaker,
-              pace: Math.min(2.0, Math.max(0.5, Number(settings.speakingSpeed ?? 1.0) || 1.0)),
-              model: 'bulbul:v3',
-            }),
-          });
-          if (ttsRes.ok) {
-            const data = (await ttsRes.json()) as { audios?: string[] };
-            if (data.audios?.[0]) {
-              const audioBuf = Buffer.from(data.audios[0], 'base64');
-              const audioId = crypto.randomUUID();
-              this.ttsCache.set(audioId, audioBuf);
-              setTimeout(() => this.ttsCache.delete(audioId), 5 * 60 * 1000).unref();
-              speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
-            }
-          } else {
-            console.error('[Sarvam TTS] failed:', ttsRes.status, await ttsRes.text());
-          }
-        } catch (err) {
-          console.error('[Sarvam TTS] error:', err);
-        }
-      } else if (elevenKey && baseUrl) {
-        try {
-          const voiceId = process.env.ELEVENLABS_VOICE_ID || 'pNInz6obpgDQGcFmaJgB';
-          const ttsRes = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId}`, {
-            method: 'POST',
-            headers: { 'xi-api-key': elevenKey, 'Content-Type': 'application/json', Accept: 'audio/mpeg' },
-            body: JSON.stringify({
-              text: replyText,
-              model_id: 'eleven_multilingual_v2',
-              voice_settings: { stability: 0.45, similarity_boost: 0.8, style: 0.35, use_speaker_boost: true },
-            }),
-          });
-          if (ttsRes.ok) {
-            const audioBuf = Buffer.from(await ttsRes.arrayBuffer());
-            const audioId = crypto.randomUUID();
-            this.ttsCache.set(audioId, audioBuf);
-            setTimeout(() => this.ttsCache.delete(audioId), 5 * 60 * 1000).unref();
-            speakTag = `<Play>${baseUrl}/api/voice/tts/${audioId}</Play>`;
-          } else {
-            console.error('[ElevenLabs TTS] failed:', ttsRes.status, await ttsRes.text());
-          }
-        } catch (err) {
-          console.error('[ElevenLabs TTS] error:', err);
-        }
-      }
+      let speakTag = '';
+      let silenceTag = '';
+      let ttsProvider = 'none';
+      let ttsMs = 0;
+      let fallbackReason: string | undefined;
 
       const silencePrompt = isJarvis
-        ? 'Hello, are you still there? Let me know if now is a good time to talk, or we can coordinate later on WhatsApp.'
+        ? gatherLang === 'gu-IN'
+          ? 'હેલો, શું તમે સાંભળી શકો છો? અત્યારે વાત કરવા માટે યોગ્ય સમય છે?'
+          : gatherLang === 'hi-IN'
+            ? 'हेलो, क्या आप सुन पा रहे हैं? क्या अभी बात करने का सही समय है?'
+            : 'Hello, are you still there? Is this a good time to talk, or should we coordinate on WhatsApp?'
         : 'Hello, are you still there? Please let me know how I can help you today.';
+
+      if (sarvamKey && baseUrl) {
+        ttsProvider = 'sarvam';
+        const [mainAudio, silenceAudio] = await Promise.all([
+          this.synthesizeSarvamTts({
+            text: replyText,
+            sarvamKey,
+            languageCode: sarvamLang,
+            speaker: sarvamSpeaker,
+            pace,
+            baseUrl,
+          }),
+          this.synthesizeSarvamTts({
+            text: silencePrompt,
+            sarvamKey,
+            languageCode: sarvamLang,
+            speaker: sarvamSpeaker,
+            pace,
+            baseUrl,
+            staticKey: `silence:${sarvamSpeaker}:${sarvamLang}:${isJarvis ? 'bde' : 'trv'}`,
+          }),
+        ]);
+        ttsMs = mainAudio.ttsMs;
+        fallbackReason = mainAudio.fallbackReason;
+        if (mainAudio.playUrl) {
+          speakTag = `<Play>${mainAudio.playUrl}</Play>`;
+        } else {
+          // Strict single-voice rule: NEVER silently switch to Polly when Sarvam is active
+          ttsProvider = 'sarvam_unavailable';
+          speakTag = '<Pause length="1"/>';
+        }
+        if (silenceAudio.playUrl) {
+          silenceTag = `<Play>${silenceAudio.playUrl}</Play>`;
+        } else {
+          silenceTag = '<Pause length="1"/>';
+        }
+      } else {
+        // Non-Sarvam configuration fallback (documented)
+        ttsProvider = 'twilio_say';
+        fallbackReason = sarvamKey ? 'missing_public_base_url' : 'sarvam_not_configured';
+        const sayLang = gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
+        speakTag = `<Say voice="Polly.Kajal-Neural" language="${sayLang}">${safeText}</Say>`;
+        silenceTag = `<Say voice="Polly.Kajal-Neural" language="${sayLang}">${silencePrompt}</Say>`;
+      }
 
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" action="${actionUrl}" method="POST" timeout="10" speechTimeout="2" speechModel="phone_call" enhanced="true" language="${gatherLang}">
+  <Gather input="speech" action="${actionUrl}" method="POST" timeout="8" speechTimeout="auto" speechModel="phone_call" enhanced="true" language="${gatherLang}">
     ${speakTag}
   </Gather>
-  <Say voice="Polly.Kajal-Neural" language="${sayLang}">${silencePrompt}</Say>
+  ${silenceTag}
   <Redirect method="POST">${actionUrl}</Redirect>
 </Response>`;
+
+      if (dedupKey) {
+        this.recentTwimlCache.set(dedupKey, { twiml, expiresAt: Date.now() + 10_000 });
+        setTimeout(() => this.recentTwimlCache.delete(dedupKey), 12_000).unref();
+      }
+
+      console.log(
+        JSON.stringify({
+          event: 'VoiceLatency',
+          callSid,
+          turn: turnNumber,
+          geminiMs,
+          ttsMs,
+          totalMs: Date.now() - turnStart,
+          ttsProvider,
+          ttsModel: ttsProvider === 'sarvam' ? 'bulbul:v3' : undefined,
+          speaker: ttsProvider === 'sarvam' ? sarvamSpeaker : undefined,
+          language: sarvamLang,
+          fallbackReason,
+          deduplicated: false,
+        }),
+      );
+
       return res.status(200).type('text/xml').send(twiml);
     }
 

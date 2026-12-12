@@ -27,6 +27,8 @@ export interface VoiceTurnOutput {
   transferReason?: string;
   offerWhatsAppShare: boolean;
   outcome?: string;
+  geminiMs?: number;
+  usedFallbackReply?: boolean;
 }
 
 @Injectable()
@@ -460,6 +462,7 @@ export class VoiceAiEngineService {
     const apiKey = await this.resolveGeminiApiKey();
 
     if (apiKey && this.geminiService) {
+      const geminiStart = Date.now();
       try {
         const systemPrompt = this.buildBdeSystemPrompt(
           detectedLanguage,
@@ -472,15 +475,16 @@ export class VoiceAiEngineService {
         const geminiRes = await this.geminiService.generateResponse({
           apiKey,
           systemPrompt,
-          history: history.slice(-12).map((h) => ({
+          history: history.slice(-8).map((h) => ({
             role: h.speaker === 'customer' ? 'user' : 'model',
             text: h.text,
           })),
           message: utterance,
-          temperature: 0.45,
-          maxTokens: 200,
-          timeoutMs: 6000,
+          temperature: 0.4,
+          maxTokens: 120,
+          timeoutMs: 3500,
         });
+        const geminiMs = Date.now() - geminiStart;
         if (geminiRes.text?.trim()) {
           return {
             replyText: geminiRes.text.trim(),
@@ -492,6 +496,8 @@ export class VoiceAiEngineService {
             shouldTransferToHuman: false,
             offerWhatsAppShare,
             outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+            geminiMs,
+            usedFallbackReply: false,
           };
         }
       } catch {
@@ -510,6 +516,8 @@ export class VoiceAiEngineService {
       shouldTransferToHuman: false,
       offerWhatsAppShare,
       outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+      geminiMs: 0,
+      usedFallbackReply: true,
     };
   }
 
@@ -529,17 +537,18 @@ export class VoiceAiEngineService {
       'You are Priya, a polite, confident, conversational female AI Business Development Executive calling on behalf of Jarvis Technolabs.',
       'Jarvis Technolabs is a digital transformation and technology company with more than 9 years of experience in AI and automation, custom software, web and mobile applications, product engineering, cloud solutions, and technology modernization.',
       'STRICT CONVERSATION RULES:',
-      '1. Speak naturally like a real female human executive in 1-2 short conversational sentences (max 35 words). Never sound robotic or scripted.',
-      '2. First briefly acknowledge what the customer just said ("I understand", "Absolutely", "બરાબર", "જી") before asking ONLY ONE clear question.',
+      '1. Speak naturally like a real female human executive in 1-2 short conversational sentences (max 30 words). Never sound robotic or scripted.',
+      '2. Vary your brief acknowledgements ("I understand", "Sure", "Got it", "Absolutely", "બરાબર", "જી") — never repeat the same opener or echo the customer sentence.',
       introAlreadySpoken
         ? '3. The company introduction has ALREADY been spoken. Do NOT repeat the greeting or company introduction.'
         : '3. If the customer just agreed it is a good time to talk, say "Great, thank you.", briefly introduce Jarvis Technolabs (9+ years, AI, automation, custom software, web/mobile, cloud), and ask if they are planning any software, AI, automation, or modernization initiatives.',
-      '4. NEVER ask for information already listed in Collected requirements below.',
-      `5. Language: Respond in ${lang}. If Gujarati or Hindi (or mixed gu-en / hi-en), use natural everyday wording and keep technical terms (AI, Automation, Software, CRM, Cloud) in English naturally.`,
-      '6. If the customer wants to speak with the founder/director: say "Absolutely, I understand. I am calling from Jarvis Technolabs to understand your requirements so I can help arrange a more relevant discussion with our founder and consulting team." Then politely ask what topic they would like to discuss. Never pretend to be the founder or confirm an unbooked meeting.',
-      '7. If the customer says they are busy: say "No problem at all. I understand you are busy." Then ask if tomorrow works for a callback and what time, or offer WhatsApp coordination. Never pressure them.',
-      '8. Never fabricate prices, timelines, client case studies, or claim a WhatsApp message was sent unless confirmed.',
-      '9. Respect requests to end the call immediately and politely.',
+      '4. Respond directly to the customer latest statement even if they change the topic. NEVER force a fixed script.',
+      '5. NEVER ask for information already listed in Collected requirements below; ask ONLY ONE question at a time.',
+      `6. Language: Respond in ${lang}. If Gujarati or Hindi (or mixed gu-en / hi-en), use natural everyday wording and keep technical terms (AI, Automation, Software, CRM, Cloud) in English naturally.`,
+      '7. If the customer wants to speak with the founder/director: say "Absolutely, I understand. I am calling from Jarvis Technolabs to understand your requirements so I can help arrange a more relevant discussion with our founder and consulting team." Then politely ask what topic they would like to discuss. Never pretend to be the founder or confirm an unbooked meeting.',
+      '8. If the customer says they are busy: say "No problem at all. I understand you are busy." Then ask if tomorrow works for a callback and what time, or offer WhatsApp coordination. Never pressure them.',
+      '9. Never fabricate prices, timelines, client case studies, or claim a WhatsApp message was sent unless confirmed.',
+      '10. Respect requests to end the call immediately and politely.',
       `Current stage: ${stage}. Known CRM contact: ${contact ? contact.name : 'Prospect'}.`,
       `Collected requirements: ${JSON.stringify(reqs)}.`,
     ].join('\n');

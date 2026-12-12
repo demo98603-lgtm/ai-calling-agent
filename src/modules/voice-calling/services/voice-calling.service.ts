@@ -247,18 +247,12 @@ export class VoiceCallingService {
     const call = await this.callRepo.findOne({ where: { id: callId } });
     if (!call) throw new NotFoundException('Call not found');
 
-    const history = await this.transcriptRepo.find({
-      where: { callId },
-      order: { createdAt: 'ASC' },
-    });
+    const [history, contact, settings] = await Promise.all([
+      this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } }),
+      call.crmContactId ? this.contactsService.findById(call.crmContactId).catch(() => null) : Promise.resolve(null),
+      this.getOrCreateSettings().catch(() => null),
+    ]);
 
-    await this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, confidence);
-
-    const contact = call.crmContactId
-      ? await this.contactsService.findById(call.crmContactId).catch(() => null)
-      : null;
-
-    const settings = await this.getOrCreateSettings().catch(() => null);
     const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings });
 
     call.language = turn.detectedLanguage;
@@ -273,24 +267,44 @@ export class VoiceCallingService {
       call.transferReason = turn.transferReason || 'Handover requested';
     }
 
-    await this.callRepo.save(call);
+    await Promise.all([
+      this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, confidence),
+      this.callRepo.save(call),
+    ]);
     await this.appendTranscript(callId, 'ai', turn.replyText, turn.detectedLanguage, turn.nextStage);
 
-    // Live-sync extracted requirements to CRM contact so data is never lost
     const reqs = turn.extractedRequirements || {};
-    if (call.crmContactId && (reqs.destination || reqs.budget || reqs.adults)) {
-      const existing = await this.contactsService.findById(call.crmContactId).catch(() => null);
-      if (existing) {
+    if (
+      call.crmContactId &&
+      (reqs.destination || reqs.budget || reqs.adults || reqs.technologyRequirement || reqs.callbackPreference || reqs.requestedFounderDiscussion)
+    ) {
+      await this.syncCrmContactWithRetry(call.crmContactId, reqs);
+    }
+
+    return { call, turn, turnNumber: Math.floor(history.length / 2) + 1 };
+  }
+
+  private async syncCrmContactWithRetry(contactId: string, reqs: Record<string, unknown>, attempts = 2) {
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const existing = await this.contactsService.findById(contactId).catch(() => null);
+        if (!existing) return;
         await this.contactsService.update(existing.id, {
           destination: (reqs.destination as string) || existing.destination || undefined,
           budget: (reqs.budget as number) || existing.budget || undefined,
           adults: (reqs.adults as number) || existing.adults || undefined,
-          leadStatus: existing.leadStatus === 'new' && reqs.destination ? 'qualified' : existing.leadStatus,
-        }).catch(() => undefined);
+          leadStatus:
+            existing.leadStatus === 'new' && (reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion)
+              ? 'qualified'
+              : existing.leadStatus,
+        });
+        return;
+      } catch (err) {
+        if (i === attempts - 1) {
+          this.logger.warn(`CRM sync failed for ${contactId} after ${attempts} attempts: ${(err as Error).message}`);
+        }
       }
     }
-
-    return { call, turn };
   }
 
   async handleTwilioTerminalCallback(callSid: string, twilioStatus: string, durationSeconds?: number) {
@@ -337,7 +351,10 @@ export class VoiceCallingService {
           destination: (reqs.destination as string) || existing.destination || undefined,
           budget: (reqs.budget as number) || existing.budget || undefined,
           adults: (reqs.adults as number) || existing.adults || undefined,
-          leadStatus: existing.leadStatus === 'new' && reqs.destination ? 'qualified' : existing.leadStatus,
+          leadStatus:
+            existing.leadStatus === 'new' && (reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion)
+              ? 'qualified'
+              : existing.leadStatus,
         });
       }
     } else if (call.phoneE164) {
@@ -347,7 +364,7 @@ export class VoiceCallingService {
         destination: (reqs.destination as string) || undefined,
         budget: (reqs.budget as number) || undefined,
         adults: (reqs.adults as number) || undefined,
-        leadStatus: reqs.destination ? 'qualified' : 'new',
+        leadStatus: reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion ? 'qualified' : 'new',
         assignedAgentId: call.assignedEmployeeId || undefined,
       });
       call.crmContactId = created.id;

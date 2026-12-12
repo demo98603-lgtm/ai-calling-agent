@@ -653,4 +653,153 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
     expect(tGu.detectedLanguage).toBe('gu-en');
     expect(tGu.replyText).toContain('existing system improve');
   });
+
+  it('enforces single Sarvam bulbul:v3 voice, zero Polly fallback, dedup, StatusCallback, and latency logging in Twilio webhook', async () => {
+    const prevKey = process.env.SARVAM_API_KEY;
+    const prevBase = process.env.PUBLIC_BASE_URL;
+    const prevTwilio = process.env.TWILIO_AUTH_TOKEN;
+    process.env.SARVAM_API_KEY = 'sarvam-test-key';
+    process.env.PUBLIC_BASE_URL = 'https://example.test';
+    process.env.TWILIO_AUTH_TOKEN = 'twilio-test-token';
+
+    const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ');
+    const originalFetch = global.fetch;
+    const fetchMock = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ audios: [wavBytes.toString('base64')] }),
+    });
+    global.fetch = fetchMock as never;
+
+    const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    try {
+      const mockService = {
+        getProvider: jest.fn(() => ({ verifyWebhookSignature: () => true })),
+        getOrCreateSettings: jest.fn().mockResolvedValue({
+          agentName: 'Priya - Jarvis Technolabs BDE',
+          speakingSpeed: 1.0,
+          greetingMessage: 'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
+          extraConfig: { personaMode: 'jarvis_bde', sarvamSpeaker: 'priya' },
+        }),
+        handleInboundCall: jest.fn().mockResolvedValue({ id: 'call-tw-1' }),
+        processCustomerUtterance: jest.fn().mockResolvedValue({
+          call: { id: 'call-tw-1' },
+          turnNumber: 1,
+          turn: {
+            replyText: 'Sure. Are you planning to build something new or improve an existing system?',
+            detectedLanguage: 'en',
+            geminiMs: 12,
+          },
+        }),
+        handleTwilioTerminalCallback: jest.fn().mockResolvedValue({ id: 'call-tw-1', status: 'completed' }),
+      };
+
+      const controller = new VoiceCallingController(mockService as never, {} as never);
+      const sendRes = () => {
+        const out: { statusCode?: number; body?: string; contentType?: string } = {};
+        const res = {
+          status(code: number) {
+            out.statusCode = code;
+            return res;
+          },
+          type(t: string) {
+            out.contentType = t;
+            return res;
+          },
+          send(b: string) {
+            out.body = b;
+            return out;
+          },
+          setHeader: jest.fn(),
+        };
+        return { res, out };
+      };
+
+      // Turn 0: initial greeting uses Sarvam bulbul:v3 and zero Polly
+      const r0 = sendRes();
+      await controller.handleProviderWebhook(
+        'twilio',
+        { 'x-twilio-signature': 'sig' },
+        { CallSid: 'CA-1', CallStatus: 'in-progress', SpeechResult: '' },
+        { query: {} } as never,
+        r0.res as never,
+      );
+      expect(r0.out.body).toContain('<Play>https://example.test/api/voice/tts/');
+      expect(r0.out.body).not.toContain('Polly.');
+      expect(r0.out.body).toContain('speechTimeout="auto"');
+
+      // Turn 1: Sarvam TTS uses priya + bulbul:v3 + 8000 Hz
+      const r1 = sendRes();
+      await controller.handleProviderWebhook(
+        'twilio',
+        { 'x-twilio-signature': 'sig' },
+        { CallSid: 'CA-1', CallStatus: 'in-progress', SpeechResult: 'AI development', From: '+919876543210' },
+        { query: {} } as never,
+        r1.res as never,
+      );
+      expect(r1.out.body).toContain('<Play>https://example.test/api/voice/tts/');
+      expect(r1.out.body).not.toContain('<Say');
+
+      const sarvamCalls = fetchMock.mock.calls.filter((c) => String(c[0]).includes('sarvam.ai'));
+      for (const callArgs of sarvamCalls) {
+        const parsedBody = JSON.parse(String((callArgs[1] as { body: string }).body));
+        expect(parsedBody.model).toBe('bulbul:v3');
+        expect(parsedBody.speaker).toBe('priya');
+        expect(parsedBody.speech_sample_rate).toBe(8000);
+      }
+
+      // Retry of identical (CallSid, SpeechResult) is deduplicated without hitting Sarvam/AI again
+      const callsBeforeDup = fetchMock.mock.calls.length;
+      const r1Dup = sendRes();
+      await controller.handleProviderWebhook(
+        'twilio',
+        { 'x-twilio-signature': 'sig' },
+        { CallSid: 'CA-1', CallStatus: 'in-progress', SpeechResult: 'AI development', From: '+919876543210' },
+        { query: {} } as never,
+        r1Dup.res as never,
+      );
+      expect(fetchMock.mock.calls.length).toBe(callsBeforeDup);
+      expect(r1Dup.out.body).toBe(r1.out.body);
+
+      // Sarvam failure NEVER falls back to Polly
+      fetchMock.mockResolvedValue({ ok: false, status: 503 });
+      const rFail = sendRes();
+      await controller.handleProviderWebhook(
+        'twilio',
+        { 'x-twilio-signature': 'sig' },
+        { CallSid: 'CA-2', CallStatus: 'in-progress', SpeechResult: 'Hello', From: '+919876543210' },
+        { query: {} } as never,
+        rFail.res as never,
+      );
+      expect(rFail.out.body).not.toContain('Polly.');
+      expect(rFail.out.body).not.toContain('<Say');
+
+      // StatusCallback updates terminal status cleanly without triggering TTS
+      const rStat = sendRes();
+      await controller.handleProviderWebhook(
+        'twilio',
+        { 'x-twilio-signature': 'sig' },
+        { CallSid: 'CA-1', CallStatus: 'completed', CallDuration: '42' },
+        { query: { callback: 'status' } } as never,
+        rStat.res as never,
+      );
+      expect(mockService.handleTwilioTerminalCallback).toHaveBeenCalledWith('CA-1', 'completed', 42);
+      expect(rStat.out.body).toContain('<Response/>');
+
+      // Diagnostics emitted
+      const latencyLogs = logSpy.mock.calls
+        .map((c) => String(c[0]))
+        .filter((s) => s.includes('VoiceLatency'));
+      expect(latencyLogs.length).toBeGreaterThanOrEqual(3);
+    } finally {
+      global.fetch = originalFetch;
+      logSpy.mockRestore();
+      if (prevKey === undefined) delete process.env.SARVAM_API_KEY;
+      else process.env.SARVAM_API_KEY = prevKey;
+      if (prevBase === undefined) delete process.env.PUBLIC_BASE_URL;
+      else process.env.PUBLIC_BASE_URL = prevBase;
+      if (prevTwilio === undefined) delete process.env.TWILIO_AUTH_TOKEN;
+      else process.env.TWILIO_AUTH_TOKEN = prevTwilio;
+    }
+  });
 });

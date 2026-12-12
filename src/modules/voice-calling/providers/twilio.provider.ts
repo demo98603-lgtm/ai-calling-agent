@@ -31,11 +31,13 @@ export class TwilioVoiceProvider implements IVoiceProvider {
       throw new Error('Twilio credentials are not configured');
     }
 
+    const sep = req.webhookUrl.includes('?') ? '&' : '?';
     const body = new URLSearchParams({
       To: req.toPhoneE164,
       From: from,
       Url: req.webhookUrl,
-      StatusCallback: req.webhookUrl,
+      StatusCallback: `${req.webhookUrl}${sep}callback=status`,
+      StatusCallbackMethod: 'POST',
     });
 
     const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {

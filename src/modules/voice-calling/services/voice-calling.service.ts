@@ -1106,23 +1106,33 @@ ${transcriptText}`;
 
     try {
       const models = Array.from(
-        new Set([process.env.GEMINI_MODEL, 'gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash'].filter(Boolean)),
+        new Set(
+          [
+            process.env.GEMINI_MODEL,
+            'gemini-2.5-flash',
+            'gemini-2.0-flash',
+            'gemini-2.0-flash-lite',
+            'gemini-1.5-flash-latest',
+          ].filter(Boolean),
+        ),
       ) as string[];
+      const versions = ['v1beta', 'v1'];
       let res: globalThis.Response | null = null;
-      for (const model of models) {
-        const attempt = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: { responseMimeType: 'application/json' },
-            }),
-          },
-        );
-        res = attempt;
-        if (attempt.ok || attempt.status !== 404) break;
+      outer: for (const ver of versions) {
+        for (const model of models) {
+          const attempt = await fetch(
+            `https://generativelanguage.googleapis.com/${ver}/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+              }),
+            },
+          );
+          res = attempt;
+          if (attempt.ok || attempt.status !== 404) break outer;
+        }
       }
       if (!res || !res.ok) {
         throw new Error(`Gemini HTTP ${res?.status ?? 'error'}`);
@@ -1130,7 +1140,10 @@ ${transcriptText}`;
       const data = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
       };
-      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
+        .replace(/^```json\s*/i, '')
+        .replace(/```$/i, '')
+        .trim();
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       const result = {
         status: 'completed',

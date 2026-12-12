@@ -482,4 +482,98 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
     expect(csv).not.toContain('"=HYPERLINK');
     expect(csv).not.toContain('"@SUM');
   });
+
+  it('returns an explicit failed result when the provider rejects an outbound call', async () => {
+    const callRepo = createMockRepo<VoiceCall>();
+    const settingsRepo = createMockRepo([
+      { id: 'set-1', provider: 'bolna', workingHoursStart: '00:00', workingHoursEnd: '23:59', timezone: 'UTC' },
+    ]);
+    const provider = new BolnaVoiceProvider();
+    jest.spyOn(provider, 'isConfigured').mockReturnValue(true);
+    jest.spyOn(provider, 'initiateOutboundCall').mockResolvedValue({
+      providerCallId: '',
+      status: 'failed',
+      raw: 'Recipient phone number is not valid',
+    });
+    const service = new VoiceCallingService(
+      callRepo as never,
+      createMockRepo() as never,
+      settingsRepo as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      provider,
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      { findById: jest.fn(), list: jest.fn().mockResolvedValue({ items: [] }), update: jest.fn(), create: jest.fn() } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    const result = await service.initiateOutboundCall({ phoneNumber: '+919876543210' });
+
+    expect(result).toMatchObject({ ok: false, initiated: false, status: 'failed' });
+    expect(result.error).toBeTruthy();
+  });
+
+  it('rejects an invalid phone number before creating a call record', async () => {
+    const callRepo = createMockRepo<VoiceCall>();
+    const settingsRepo = createMockRepo([
+      { id: 'set-1', provider: 'bolna', workingHoursStart: '00:00', workingHoursEnd: '23:59', timezone: 'UTC' },
+    ]);
+    const service = new VoiceCallingService(
+      callRepo as never,
+      createMockRepo() as never,
+      settingsRepo as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      { findById: jest.fn(), list: jest.fn(), update: jest.fn(), create: jest.fn() } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    await expect(service.initiateOutboundCall({ phoneNumber: '123' })).rejects.toThrow('valid phone number');
+    expect(callRepo.store).toHaveLength(0);
+  });
+
+  it('rejects campaigns with a blank name and invalid retry limits', async () => {
+    const campaignRepo = createMockRepo();
+    const service = new VoiceCallingService(
+      createMockRepo<VoiceCall>() as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      campaignRepo as never,
+      createMockRepo() as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      { findById: jest.fn(), list: jest.fn(), update: jest.fn(), create: jest.fn() } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    await expect(service.createCampaign({ name: '   ' })).rejects.toThrow('Campaign name is required');
+    await expect(service.createCampaign({ name: 'Test', maxRetries: 99 })).rejects.toThrow('Max retries');
+  });
+
+  it('reports Gemini provider errors without returning success', async () => {
+    process.env.GEMINI_API_KEY = 'AIzaTest';
+    const gemini = {
+      generateResponse: jest.fn().mockRejectedValue(new Error('Gemini API error [404] on v1beta/models/gemini-2.5-flash')),
+    };
+    const controller = new VoiceCallingController({} as never, gemini as never);
+
+    const result = await controller.testGemini({ message: 'Dubai package', language: 'en' });
+
+    expect(result).toMatchObject({ ok: false });
+    expect(result.error).toContain('Gemini API error');
+  });
 });

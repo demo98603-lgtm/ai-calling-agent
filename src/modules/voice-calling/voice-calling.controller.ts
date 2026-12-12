@@ -8,12 +8,16 @@ import { VoiceCallingService } from './services/voice-calling.service';
 import type { VoiceProvider } from './entities/voice-call.entity';
 import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
 import { VoiceCampaign } from './entities/voice-campaign.entity';
+import { GeminiService } from '../ai/services/gemini.service';
 
 @ApiTags('Voice Calling')
 @Controller('voice')
 export class VoiceCallingController {
   private readonly ttsCache = new Map<string, Buffer>();
-  constructor(private readonly voiceService: VoiceCallingService) {}
+  constructor(
+    private readonly voiceService: VoiceCallingService,
+    private readonly geminiService: GeminiService,
+  ) {}
 
   @Public()
   @Get('tts/:id')
@@ -243,29 +247,16 @@ export class VoiceCallingController {
       return { ok: false, error: 'GEMINI_API_KEY is not configured on the server.' };
     }
     try {
-      const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
-      const prompt = [
-        body.systemPrompt || 'You are Aarav, a friendly travel consultant for Jainam Tours & Travellers. Reply in 1-2 short sentences.',
-        `Language: ${body.language || 'en'}`,
-        `Customer: ${body.message}`,
-      ].join('\n\n');
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }] }),
-        },
-      );
-      if (!res.ok) {
-        const errText = await res.text();
-        return { ok: false, error: `Gemini API error (${res.status}): ${errText.slice(0, 200)}` };
-      }
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const reply = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
-      return { ok: true, model, reply };
+      const result = await this.geminiService.generateResponse({
+        apiKey,
+        model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
+        systemPrompt:
+          body.systemPrompt ||
+          'You are Aarav, a friendly travel consultant for Jainam Tours & Travellers. Reply in 1-2 short sentences.',
+        message: body.message,
+        timeoutMs: 10_000,
+      });
+      return { ok: true, model: result.model, reply: result.text };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }

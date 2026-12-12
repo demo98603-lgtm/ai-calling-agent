@@ -162,9 +162,31 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
     setPage(0);
   };
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
     const url = `/api/voice/calls/export?${buildQueryParams(true).toString()}`;
-    window.open(url, '_blank');
+    try {
+      const res = await fetch(url, { credentials: 'include', headers: { 'X-Requested-With': 'OpenWA-Dashboard' } });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || `CSV export failed (${res.status})`);
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('text/csv')) throw new Error('Server did not return a CSV file.');
+      const blob = await res.blob();
+      const disposition = res.headers.get('content-disposition') || '';
+      const match = disposition.match(/filename="?([^";]+)"?/i);
+      const filename = match?.[1] || `call-history-${new Date().toISOString().slice(0, 10)}.csv`;
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      setError((err as Error).message || 'Failed to download call history CSV.');
+    }
   };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));

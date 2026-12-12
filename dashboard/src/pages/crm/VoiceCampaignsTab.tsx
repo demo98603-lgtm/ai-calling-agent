@@ -73,6 +73,18 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
   const [retryDelayMinutes, setRetryDelayMinutes] = useState(60);
   const [scheduleAt, setScheduleAt] = useState('');
   const [introScript, setIntroScript] = useState('');
+  const [nameError, setNameError] = useState('');
+
+  const goToNextWizardStep = () => {
+    if (wizardStep === 1) {
+      if (!name.trim()) {
+        setNameError('Campaign name is required.');
+        return;
+      }
+      setNameError('');
+    }
+    setWizardStep((s) => ((s + 1) as 1 | 2 | 3));
+  };
 
   const kpis = useMemo(() => {
     let active = 0;
@@ -442,10 +454,15 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                     <input
                       type="text"
                       value={name}
-                      onChange={(e) => setName(e.target.value)}
+                      onChange={(e) => {
+                        setName(e.target.value);
+                        if (e.target.value.trim()) setNameError('');
+                      }}
                       placeholder="e.g. Dubai Summer Holiday Follow-up"
-                      style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                      aria-invalid={Boolean(nameError)}
+                      style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: `1px solid ${nameError ? '#dc2626' : '#cbd5e1'}`, boxSizing: 'border-box' }}
                     />
+                    {nameError && <div role="alert" style={{ color: '#b91c1c', marginTop: 4, fontSize: 12 }}>{nameError}</div>}
                   </label>
                   <label style={{ fontSize: 13, fontWeight: 600 }}>
                     Objective
@@ -535,7 +552,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                   {wizardStep < 3 ? (
                     <button
                       type="button"
-                      onClick={() => setWizardStep((s) => ((s + 1) as 1 | 2 | 3))}
+                      onClick={goToNextWizardStep}
                       style={{ padding: '8px 16px', borderRadius: 8, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}
                     >
                       Next

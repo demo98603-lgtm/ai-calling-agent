@@ -160,6 +160,10 @@ export class VoiceCallingService {
     }
 
     const phoneE164 = this.normalizePhone(params.phoneNumber);
+    const dialDigits = phoneE164.replace(/\D/g, '');
+    if (dialDigits.length < 10 || dialDigits.length > 15) {
+      throw new BadRequestException('Enter a valid phone number with country code.');
+    }
     for (const activeStatus of ['initiated', 'ringing'] as const) {
       const duplicate = await this.callRepo.findOne({
         where: { phoneE164, direction: 'outbound', status: activeStatus },
@@ -196,24 +200,45 @@ export class VoiceCallingService {
 
     const provider = this.getProvider(settings.provider);
     if (provider.isConfigured()) {
-      const webhookUrl = `${process.env.PUBLIC_BASE_URL || 'http://localhost:3000'}/api/voice/webhooks/${settings.provider}`;
-      const res = await provider.initiateOutboundCall({
-        callId: saved.id,
-        toPhoneE164: phoneE164,
-        language: saved.language,
-        greetingMessage: settings.greetingMessage,
-        webhookUrl,
-        metadata: { crmContactId: contact?.id, employeeId: saved.assignedEmployeeId },
-      });
-      saved.providerCallId = res.providerCallId || saved.providerCallId;
-      saved.status = res.status === 'failed' ? 'failed' : 'ringing';
-      if (res.status === 'failed' && res.raw) {
-        saved.summary = typeof res.raw === 'string' ? res.raw : JSON.stringify(res.raw);
+      try {
+        const webhookUrl = `${process.env.PUBLIC_BASE_URL || 'http://localhost:3000'}/api/voice/webhooks/${settings.provider}`;
+        const res = await provider.initiateOutboundCall({
+          callId: saved.id,
+          toPhoneE164: phoneE164,
+          language: saved.language,
+          greetingMessage: settings.greetingMessage,
+          webhookUrl,
+          metadata: { crmContactId: contact?.id, employeeId: saved.assignedEmployeeId },
+        });
+        saved.providerCallId = res.providerCallId || saved.providerCallId;
+        saved.status = res.status === 'failed' ? 'failed' : 'ringing';
+        if (res.status === 'failed' && res.raw) {
+          saved.summary = typeof res.raw === 'string' ? res.raw : JSON.stringify(res.raw);
+        }
+        await this.callRepo.save(saved);
+        return {
+          ...saved,
+          ok: res.status !== 'failed',
+          initiated: res.status !== 'failed',
+          error: res.status === 'failed' ? 'Provider rejected the outbound call.' : null,
+        };
+      } catch (err) {
+        saved.status = 'failed';
+        saved.summary = (err as Error).message || 'Provider call initiation failed.';
+        await this.callRepo.save(saved);
+        return {
+          ...saved,
+          ok: false,
+          initiated: false,
+          error: saved.summary,
+        };
       }
-      await this.callRepo.save(saved);
     }
 
-    return saved;
+    saved.status = 'failed';
+    saved.summary = 'Voice provider is not configured.';
+    await this.callRepo.save(saved);
+    return { ...saved, ok: false, initiated: false, error: saved.summary };
   }
 
   async processCustomerUtterance(callId: string, utterance: string, confidence = 0.95) {
@@ -704,8 +729,19 @@ export class VoiceCallingService {
   }
 
   async createCampaign(data: Partial<VoiceCampaign>) {
+    const name = typeof data.name === 'string' ? data.name.trim() : '';
+    if (!name) {
+      throw new BadRequestException('Campaign name is required.');
+    }
+    if (typeof data.maxRetries === 'number' && (data.maxRetries < 0 || data.maxRetries > 5)) {
+      throw new BadRequestException('Max retries must be between 0 and 5.');
+    }
+    if (typeof data.retryDelayMinutes === 'number' && (data.retryDelayMinutes < 5 || data.retryDelayMinutes > 1440)) {
+      throw new BadRequestException('Retry delay must be between 5 and 1440 minutes.');
+    }
     const campaign = this.campaignRepo.create({
       ...data,
+      name,
       activityLog: [{ action: 'Campaign Created', at: new Date().toISOString() }],
     });
     return this.campaignRepo.save(campaign);

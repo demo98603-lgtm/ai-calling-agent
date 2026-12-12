@@ -37,6 +37,7 @@ export const VoiceCalling: React.FC = () => {
   const [settings, setSettings] = useState<VoiceSettingsData | null>(null);
   const [campaigns, setCampaigns] = useState<VoiceCampaignItem[]>([]);
   const [outboundPhone, setOutboundPhone] = useState('');
+  const [outboundPending, setOutboundPending] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
   const loadAll = async () => {
@@ -86,20 +87,46 @@ export const VoiceCalling: React.FC = () => {
 
   const handleOutboundCall = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!outboundPhone.trim()) return;
-    const res = await fetch('/api/voice/calls/outbound', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-      body: JSON.stringify({ phoneNumber: outboundPhone.trim() }),
-    });
-    if (res.ok) {
-      setOutboundPhone('');
-      setStatusMsg('Outbound AI call initiated.');
-      void loadAll();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      setStatusMsg(err.message || 'Failed to initiate outbound call.');
+    if (outboundPending) return;
+    const phone = outboundPhone.trim();
+    if (!phone) {
+      setStatusMsg('Enter a phone number before starting a call.');
+      return;
+    }
+    const digits = phone.replace(/\D/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      setStatusMsg('Enter a valid phone number with country code.');
+      return;
+    }
+    setOutboundPending(true);
+    try {
+      const res = await fetch('/api/voice/calls/outbound', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+        body: JSON.stringify({ phoneNumber: phone }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setStatusMsg(data.message || 'Call initiation was rejected.');
+        return;
+      }
+      if (data?.ok === true && (data.status === 'initiated' || data.status === 'ringing')) {
+        setOutboundPhone('');
+        setStatusMsg('Outbound AI call initiated.');
+        void loadAll();
+        return;
+      }
+      if (data?.status === 'failed') {
+        setStatusMsg(data.error || data.summary || 'Provider rejected the outbound call.');
+        void loadAll();
+        return;
+      }
+      setStatusMsg('Call initiation returned an unexpected response.');
+    } catch {
+      setStatusMsg('Could not contact the voice calling service.');
+    } finally {
+      setOutboundPending(false);
     }
   };
 
@@ -124,9 +151,9 @@ export const VoiceCalling: React.FC = () => {
 
   return (
     <div style={{ padding: '24px', maxWidth: 1200, margin: '0 auto' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 20 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 24, color: '#352D39' }}>AI Voice Calling Agent</h1>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 20 }}>
+        <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+          <h1 style={{ margin: 0, fontSize: 'clamp(20px, 3vw, 24px)', lineHeight: 1.12, color: '#352D39', overflowWrap: 'anywhere' }}>AI Voice Calling Agent</h1>
           <p style={{ margin: '4px 0 0', color: '#64748b' }}>
             Jainam Tours &amp; Travellers — Multilingual AI Travel Sales &amp; Booking Assistant
           </p>
@@ -141,6 +168,7 @@ export const VoiceCalling: React.FC = () => {
           />
           <button
             type="submit"
+            disabled={outboundPending}
             style={{
               padding: '8px 16px',
               borderRadius: 6,
@@ -148,10 +176,11 @@ export const VoiceCalling: React.FC = () => {
               color: '#fff',
               fontWeight: 600,
               border: 'none',
-              cursor: 'pointer',
+              cursor: outboundPending ? 'not-allowed' : 'pointer',
+              opacity: outboundPending ? 0.7 : 1,
             }}
           >
-            Start AI Call
+            {outboundPending ? 'Starting...' : 'Start AI Call'}
           </button>
         </form>
       </div>

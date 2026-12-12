@@ -735,6 +735,255 @@ export class VoiceCallingService {
     return this.campaignRepo.save(campaign);
   }
 
+  async getReportsSummary(filters: {
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+    direction?: string;
+    campaignId?: string;
+    language?: string;
+    status?: string;
+  }) {
+    const now = new Date();
+    let start: Date;
+    let end: Date = new Date(now);
+    end.setHours(23, 59, 59, 999);
+
+    if (filters.startDate && filters.endDate) {
+      start = new Date(filters.startDate);
+      end = new Date(filters.endDate);
+      end.setHours(23, 59, 59, 999);
+    } else {
+      start = new Date(now);
+      const r = filters.range || '7d';
+      if (r === 'today') {
+        start.setHours(0, 0, 0, 0);
+      } else if (r === 'yesterday') {
+        start.setDate(start.getDate() - 1);
+        start.setHours(0, 0, 0, 0);
+        end = new Date(start);
+        end.setHours(23, 59, 59, 999);
+      } else if (r === '30d') {
+        start.setDate(start.getDate() - 29);
+        start.setHours(0, 0, 0, 0);
+      } else if (r === 'month') {
+        start = new Date(now.getFullYear(), now.getMonth(), 1);
+      } else if (r === 'year') {
+        start = new Date(now.getFullYear(), 0, 1);
+      } else {
+        start.setDate(start.getDate() - 6);
+        start.setHours(0, 0, 0, 0);
+      }
+    }
+
+    const qb = this.callRepo
+      .createQueryBuilder('c')
+      .where('c.createdAt >= :start AND c.createdAt <= :end', { start, end });
+    if (filters.direction && filters.direction !== 'all') {
+      qb.andWhere('c.direction = :direction', { direction: filters.direction });
+    }
+    if (filters.campaignId && filters.campaignId !== 'all') {
+      qb.andWhere('c.campaignId = :campaignId', { campaignId: filters.campaignId });
+    }
+    if (filters.language && filters.language !== 'all') {
+      qb.andWhere('c.language = :language', { language: filters.language });
+    }
+    if (filters.status && filters.status !== 'all') {
+      qb.andWhere('c.status = :status', { status: filters.status });
+    }
+
+    const calls = await qb.orderBy('c.createdAt', 'ASC').getMany();
+    const campaigns = await this.campaignRepo.find({ order: { createdAt: 'DESC' } });
+    const settings = await this.getOrCreateSettings();
+
+    const answeredSet = new Set(['answered', 'in_progress', 'completed', 'transferred']);
+    const missedSet = new Set(['missed', 'no_answer', 'busy']);
+
+    let answeredCalls = 0;
+    let missedCalls = 0;
+    let failedCalls = 0;
+    let completedCalls = 0;
+    let transferredCalls = 0;
+    let totalTalkSeconds = 0;
+    let validDurationCount = 0;
+
+    const inboundStats = { total: 0, answered: 0, missed: 0, failed: 0, durSum: 0, durCount: 0 };
+    const outboundStats = { total: 0, answered: 0, missed: 0, failed: 0, durSum: 0, durCount: 0 };
+    const langMap = new Map<string, { language: string; total: number; answered: number; failed: number; durSum: number; durCount: number; qualified: number }>();
+    const dailyMap = new Map<string, { date: string; total: number; inbound: number; outbound: number; answered: number; missed: number; failed: number }>();
+    const durationBuckets = { under30s: 0, s30to60: 0, m1to3: 0, m3to5: 0, m5to10: 0, above10m: 0 };
+
+    const qualifiedContactIds = new Set<string>();
+    const bookingIds = new Set<string>();
+    const followUpIds = new Set<string>();
+
+    for (const c of calls) {
+      const isAns = answeredSet.has(c.status);
+      const isMiss = missedSet.has(c.status);
+      const isFail = c.status === 'failed';
+      if (isAns) answeredCalls++;
+      if (isMiss) missedCalls++;
+      if (isFail) failedCalls++;
+      if (c.status === 'completed') completedCalls++;
+      if (c.status === 'transferred') transferredCalls++;
+
+      if (isAns && c.durationSeconds > 0) {
+        totalTalkSeconds += c.durationSeconds;
+        validDurationCount++;
+        if (c.durationSeconds < 30) durationBuckets.under30s++;
+        else if (c.durationSeconds < 60) durationBuckets.s30to60++;
+        else if (c.durationSeconds <= 180) durationBuckets.m1to3++;
+        else if (c.durationSeconds <= 300) durationBuckets.m3to5++;
+        else if (c.durationSeconds <= 600) durationBuckets.m5to10++;
+        else durationBuckets.above10m++;
+      }
+
+      const dirTarget = c.direction === 'inbound' ? inboundStats : outboundStats;
+      dirTarget.total++;
+      if (isAns) dirTarget.answered++;
+      if (isMiss) dirTarget.missed++;
+      if (isFail) dirTarget.failed++;
+      if (isAns && c.durationSeconds > 0) {
+        dirTarget.durSum += c.durationSeconds;
+        dirTarget.durCount++;
+      }
+
+      const langKey = c.language || 'Unknown';
+      const lEntry = langMap.get(langKey) || { language: langKey, total: 0, answered: 0, failed: 0, durSum: 0, durCount: 0, qualified: 0 };
+      lEntry.total++;
+      if (isAns) lEntry.answered++;
+      if (isFail) lEntry.failed++;
+      if (isAns && c.durationSeconds > 0) {
+        lEntry.durSum += c.durationSeconds;
+        lEntry.durCount++;
+      }
+      if (c.outcome === 'qualified' || c.bookingId) lEntry.qualified++;
+      langMap.set(langKey, lEntry);
+
+      const dateKey = (c.createdAt ? new Date(c.createdAt) : new Date()).toISOString().slice(0, 10);
+      const dEntry = dailyMap.get(dateKey) || { date: dateKey, total: 0, inbound: 0, outbound: 0, answered: 0, missed: 0, failed: 0 };
+      dEntry.total++;
+      if (c.direction === 'inbound') dEntry.inbound++;
+      else dEntry.outbound++;
+      if (isAns) dEntry.answered++;
+      if (isMiss) dEntry.missed++;
+      if (isFail) dEntry.failed++;
+      dailyMap.set(dateKey, dEntry);
+
+      if (c.crmContactId && (c.outcome === 'qualified' || c.bookingId)) {
+        qualifiedContactIds.add(c.crmContactId);
+      }
+      if (c.bookingId) bookingIds.add(c.bookingId);
+      if (c.followUpId) followUpIds.add(c.followUpId);
+    }
+
+    const totalCalls = calls.length;
+    const answerRate = totalCalls > 0 ? Math.round((answeredCalls / totalCalls) * 1000) / 10 : 0;
+    const avgDurationSeconds = validDurationCount > 0 ? Math.round(totalTalkSeconds / validDurationCount) : 0;
+    const qualifiedLeads = qualifiedContactIds.size;
+    const confirmedBookings = bookingIds.size;
+    const bookingConversionRate = qualifiedLeads > 0 ? Math.round((confirmedBookings / qualifiedLeads) * 1000) / 10 : 0;
+
+    return {
+      generatedAt: new Date().toISOString(),
+      period: { startDate: start.toISOString(), endDate: end.toISOString() },
+      kpis: {
+        totalCalls,
+        answeredCalls,
+        missedCalls,
+        failedCalls,
+        completedCalls,
+        transferredCalls,
+        avgDurationSeconds,
+        totalTalkSeconds,
+        answerRate,
+        qualifiedLeads,
+        confirmedBookings,
+        followUpsCreated: followUpIds.size,
+        bookingConversionRate,
+      },
+      directionBreakdown: {
+        inbound: {
+          ...inboundStats,
+          answerRate: inboundStats.total > 0 ? Math.round((inboundStats.answered / inboundStats.total) * 1000) / 10 : 0,
+          avgDurationSeconds: inboundStats.durCount > 0 ? Math.round(inboundStats.durSum / inboundStats.durCount) : 0,
+        },
+        outbound: {
+          ...outboundStats,
+          answerRate: outboundStats.total > 0 ? Math.round((outboundStats.answered / outboundStats.total) * 1000) / 10 : 0,
+          avgDurationSeconds: outboundStats.durCount > 0 ? Math.round(outboundStats.durSum / outboundStats.durCount) : 0,
+        },
+      },
+      languageBreakdown: Array.from(langMap.values()).map((l) => ({
+        language: l.language,
+        total: l.total,
+        answered: l.answered,
+        failed: l.failed,
+        avgDurationSeconds: l.durCount > 0 ? Math.round(l.durSum / l.durCount) : 0,
+        qualifiedLeads: l.qualified,
+      })),
+      durationBuckets,
+      dailyTrends: Array.from(dailyMap.values()),
+      agentPerformance: {
+        agentName: settings.agentName,
+        totalCalls,
+        answeredCalls,
+        completedCalls,
+        transferredCalls,
+        failedCalls,
+        avgDurationSeconds,
+        qualifiedLeads,
+        completionRate: totalCalls > 0 ? Math.round((completedCalls / totalCalls) * 1000) / 10 : 0,
+      },
+      campaigns: campaigns.map((camp) => ({
+        id: camp.id,
+        name: camp.name,
+        objective: camp.objective,
+        status: camp.status,
+        answeredCount: camp.answeredCount || 0,
+        qualifiedCount: camp.qualifiedCount || 0,
+        failedCount: camp.failedCount || 0,
+        completedCount: camp.completedCount || 0,
+      })),
+    };
+  }
+
+  async exportReportsCsv(filters: {
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+    direction?: string;
+    campaignId?: string;
+    language?: string;
+    status?: string;
+  }): Promise<string> {
+    const summary = await this.getReportsSummary(filters);
+    const safeCell = (v: unknown) => {
+      const s = String(v ?? '');
+      const neutralized = /^[=+\-@]/.test(s) ? `'${s}` : s;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
+    const lines = [
+      ['Report Generated', summary.generatedAt].map(safeCell).join(','),
+      ['Period Start', summary.period.startDate, 'Period End', summary.period.endDate].map(safeCell).join(','),
+      '',
+      ['Metric', 'Value'].map(safeCell).join(','),
+      ['Total Calls', summary.kpis.totalCalls].map(safeCell).join(','),
+      ['Answered Calls', summary.kpis.answeredCalls].map(safeCell).join(','),
+      ['Missed Calls', summary.kpis.missedCalls].map(safeCell).join(','),
+      ['Failed Calls', summary.kpis.failedCalls].map(safeCell).join(','),
+      ['Completed Calls', summary.kpis.completedCalls].map(safeCell).join(','),
+      ['Answer Rate (%)', summary.kpis.answerRate].map(safeCell).join(','),
+      ['Avg Answered Duration (s)', summary.kpis.avgDurationSeconds].map(safeCell).join(','),
+      ['Total Talk Time (s)', summary.kpis.totalTalkSeconds].map(safeCell).join(','),
+      ['Qualified Leads', summary.kpis.qualifiedLeads].map(safeCell).join(','),
+      ['Confirmed Bookings', summary.kpis.confirmedBookings].map(safeCell).join(','),
+      ['Follow-ups Created', summary.kpis.followUpsCreated].map(safeCell).join(','),
+      ['Booking Conversion Rate (%)', summary.kpis.bookingConversionRate].map(safeCell).join(','),
+    ];
+    return lines.join('\n');
+  }
+
   private async appendTranscript(
     callId: string,
     speaker: VoiceCallTranscript['speaker'],

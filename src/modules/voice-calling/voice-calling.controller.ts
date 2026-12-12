@@ -47,6 +47,52 @@ export class VoiceCallingController {
     return this.voiceService.getOverviewStats({ range, startDate, endDate });
   }
 
+  @Get('reports/summary')
+  async getReportsSummary(
+    @Query('range') range?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('direction') direction?: string,
+    @Query('campaignId') campaignId?: string,
+    @Query('language') language?: string,
+    @Query('status') status?: string,
+  ) {
+    return this.voiceService.getReportsSummary({
+      range,
+      startDate,
+      endDate,
+      direction,
+      campaignId,
+      language,
+      status,
+    });
+  }
+
+  @Get('reports/export')
+  async exportReports(
+    @Res() res: Response,
+    @Query('range') range?: string,
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+    @Query('direction') direction?: string,
+    @Query('campaignId') campaignId?: string,
+    @Query('language') language?: string,
+    @Query('status') status?: string,
+  ) {
+    const csv = await this.voiceService.exportReportsCsv({
+      range,
+      startDate,
+      endDate,
+      direction,
+      campaignId,
+      language,
+      status,
+    });
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="voice-reports-${new Date().toISOString().slice(0, 10)}.csv"`);
+    return res.status(200).send(csv);
+  }
+
   @Get('calls')
   async listCalls(
     @Query('status') status?: string,

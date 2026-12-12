@@ -160,7 +160,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
         body: JSON.stringify({
           text: textToSpeak || 'Namaste! Welcome to Jainam Tours and Travellers.',
           language: testLang,
-          speaker: extra.sarvamSpeaker || 'meera',
+          speaker: extra.sarvamSpeaker || 'anushka',
         }),
       });
       const data = await res.json();
@@ -424,14 +424,24 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                 <label style={{ fontSize: 13, fontWeight: 600 }}>
                   Sarvam AI Speaker
                   <select
-                    value={extra.sarvamSpeaker || 'meera'}
+                    value={extra.sarvamSpeaker || 'anushka'}
                     onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
                     style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
                   >
-                    <option value="meera">Meera (Female, Natural Indian)</option>
-                    <option value="pavithra">Pavithra (Female, Warm)</option>
-                    <option value="maitreyi">Maitreyi (Female, Clear)</option>
-                    <option value="arvind">Arvind (Male, Professional)</option>
+                    <option value="anushka">Anushka (Female, Natural Indian)</option>
+                    <option value="manisha">Manisha (Female, Warm)</option>
+                    <option value="vidya">Vidya (Female, Clear)</option>
+                    <option value="priya">Priya (Female, Conversational)</option>
+                    <option value="neha">Neha (Female, Friendly)</option>
+                    <option value="pooja">Pooja (Female, Soft)</option>
+                    <option value="ritu">Ritu (Female, Expressive)</option>
+                    <option value="abhilash">Abhilash (Male, Professional)</option>
+                    <option value="karun">Karun (Male, Warm)</option>
+                    <option value="hitesh">Hitesh (Male, Clear)</option>
+                    <option value="aditya">Aditya (Male, Conversational)</option>
+                    <option value="rahul">Rahul (Male, Friendly)</option>
+                    <option value="rohan">Rohan (Male, Natural)</option>
+                    <option value="arya">Arya (Neutral)</option>
                   </select>
                 </label>
                 <label style={{ fontSize: 13, fontWeight: 600 }}>

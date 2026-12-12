@@ -279,7 +279,7 @@ export class VoiceCallingController {
         body: JSON.stringify({
           inputs: [body.text || 'Namaste! Welcome to Jainam Tours and Travellers.'],
           target_language_code: targetLang,
-          speaker: body.speaker || 'meera',
+          speaker: body.speaker || 'anushka',
           model: 'bulbul:v1',
         }),
       });

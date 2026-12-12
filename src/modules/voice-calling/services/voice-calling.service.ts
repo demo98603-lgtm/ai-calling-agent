@@ -1111,9 +1111,9 @@ ${transcriptText}`;
       if (this.geminiService) {
         const gRes = await this.geminiService.generateResponse({
           apiKey,
-          userPrompt: prompt,
+          message: prompt,
           temperature: 0.2,
-          maxOutputTokens: 1024,
+          maxTokens: 1024,
         });
         rawText = (gRes.text || '{}')
           .replace(/^```json\s*/i, '')

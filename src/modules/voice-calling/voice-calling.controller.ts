@@ -280,7 +280,7 @@ export class VoiceCallingController {
           inputs: [body.text || 'Namaste! Welcome to Jainam Tours and Travellers.'],
           target_language_code: targetLang,
           speaker: body.speaker || 'anushka',
-          model: 'bulbul:v1',
+          model: 'bulbul:v3',
         }),
       });
       if (!res.ok) {

@@ -8,7 +8,7 @@ export const BROWSER_SESSION_COOKIE_NAME = 'openwa_session';
 export const DASHBOARD_CSRF_HEADER = 'x-requested-with';
 export const DASHBOARD_CSRF_HEADER_VALUE = 'OpenWA-Dashboard';
 
-export const DEFAULT_BROWSER_SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const DEFAULT_BROWSER_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 export const MIN_BROWSER_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_BROWSER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 

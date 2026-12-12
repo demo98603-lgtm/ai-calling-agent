@@ -293,6 +293,25 @@ export class VoiceCallingService {
     return { call, turn };
   }
 
+  async handleTwilioTerminalCallback(callSid: string, twilioStatus: string, durationSeconds?: number) {
+    const call = await this.callRepo.findOne({ where: { providerCallId: callSid } });
+    if (!call) return null;
+    if (['completed', 'missed', 'failed', 'transferred', 'no_answer', 'busy'].includes(call.status)) {
+      return call;
+    }
+    const statusMap: Record<string, VoiceCall['status']> = {
+      completed: 'completed',
+      busy: 'busy',
+      'no-answer': 'no_answer',
+      failed: 'failed',
+      canceled: 'missed',
+    };
+    return this.completeCall(call.id, {
+      status: statusMap[twilioStatus] || 'completed',
+      durationSeconds,
+    });
+  }
+
   async completeCall(callId: string, overrides?: { status?: VoiceCall['status']; durationSeconds?: number; recordingUrl?: string }) {
     const call = await this.callRepo.findOne({ where: { id: callId } });
     if (!call) throw new NotFoundException('Call not found');

@@ -24,8 +24,11 @@ export class VoiceCallingController {
   serveTtsAudio(@Param('id') id: string, @Res() res: Response) {
     const buf = this.ttsCache.get(id);
     if (!buf) return res.status(404).send('Not found');
-    this.ttsCache.delete(id);
-    return res.status(200).type('audio/mpeg').send(buf);
+    const isWav = buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'RIFF';
+    res.setHeader('Content-Type', isWav ? 'audio/wav' : 'audio/mpeg');
+    res.setHeader('Content-Length', String(buf.length));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(buf);
   }
 
   @Get('health')
@@ -375,14 +378,23 @@ export class VoiceCallingController {
     }
 
     if (providerName === 'twilio') {
+      const callSid = String(body.CallSid || '');
+      const speech = String(body.SpeechResult || '').trim();
+      const twilioStatus = String(body.CallStatus || '').toLowerCase();
+
+      // Handle Twilio terminal StatusCallback webhooks cleanly without playing TwiML
+      if (!speech && callSid && ['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(twilioStatus)) {
+        const dur = Number(body.CallDuration || body.Duration || 0) || undefined;
+        await this.voiceService.handleTwilioTerminalCallback?.(callSid, twilioStatus, dur);
+        return res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response/>');
+      }
+
       const settings = await this.voiceService.getOrCreateSettings();
       const extra = (settings.extraConfig || {}) as Record<string, any>;
-      const sarvamSpeaker = (extra.sarvamSpeaker as string) || process.env.SARVAM_SPEAKER || 'anushka';
+      const sarvamSpeaker = (extra.sarvamSpeaker as string) || process.env.SARVAM_SPEAKER || 'priya';
       const isJarvis =
         extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings.agentName || '');
       const greetingsMap = (extra.greetings || {}) as Record<string, string>;
-      const speech = String(body.SpeechResult || '').trim();
-      const callSid = String(body.CallSid || '');
       let replyText = settings.greetingMessage;
 
       let gatherLang = 'en-IN';
@@ -406,8 +418,9 @@ export class VoiceCallingController {
       }
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
+      const sayLang = gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
-      let speakTag = `<Say voice="Polly.Kajal-Neural" language="en-IN">${safeText}</Say>`;
+      let speakTag = `<Say voice="Polly.Kajal-Neural" language="${sayLang}">${safeText}</Say>`;
 
       const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
       const sarvamKey = process.env.SARVAM_API_KEY;
@@ -419,7 +432,7 @@ export class VoiceCallingController {
           const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
             method: 'POST',
             headers: { 'api-subscription-key': sarvamKey, 'Content-Type': 'application/json' },
-            signal: AbortSignal.timeout(5000),
+            signal: AbortSignal.timeout(8000),
             body: JSON.stringify({
               inputs: [replyText.slice(0, 500)],
               target_language_code: sarvamLang,
@@ -478,7 +491,7 @@ export class VoiceCallingController {
   <Gather input="speech" action="${actionUrl}" method="POST" timeout="10" speechTimeout="2" speechModel="phone_call" enhanced="true" language="${gatherLang}">
     ${speakTag}
   </Gather>
-  <Say voice="Polly.Kajal-Neural" language="en-IN">${silencePrompt}</Say>
+  <Say voice="Polly.Kajal-Neural" language="${sayLang}">${silencePrompt}</Say>
   <Redirect method="POST">${actionUrl}</Redirect>
 </Response>`;
       return res.status(200).type('text/xml').send(twiml);

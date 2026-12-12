@@ -135,6 +135,9 @@ export class VoiceCall {
   @Column({ type: 'text', nullable: true })
   transferReason?: string | null;
 
+  @Column({ type: jsonColumnType(), nullable: true })
+  intelligenceData?: Record<string, unknown> | null;
+
   @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
   createdAt?: Date | null;
 

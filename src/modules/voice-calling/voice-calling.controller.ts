@@ -202,6 +202,20 @@ export class VoiceCallingController {
     return this.voiceService.hangupCall(id);
   }
 
+  @Post('calls/:id/analyze')
+  async analyzeCall(@Param('id') id: string) {
+    return this.voiceService.analyzeCallIntelligence(id);
+  }
+
+  @Post('calls/:id/actions/:actionId')
+  async decideAction(
+    @Param('id') id: string,
+    @Param('actionId') actionId: string,
+    @Body() body: { decision: 'approved' | 'rejected' },
+  ) {
+    return this.voiceService.decideSuggestedAction(id, actionId, body.decision);
+  }
+
   @Get('settings')
   async getSettings() {
     return this.voiceService.getOrCreateSettings();

@@ -984,6 +984,115 @@ export class VoiceCallingService {
     return lines.join('\n');
   }
 
+  async analyzeCallIntelligence(callId: string) {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+    const transcripts = await this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } });
+
+    if (transcripts.length === 0) {
+      const unavailable = {
+        status: 'unavailable',
+        analyzedAt: new Date().toISOString(),
+        version: 'v1',
+        reason: 'No transcript available for analysis.',
+      };
+      call.intelligenceData = unavailable;
+      await this.callRepo.save(call);
+      return unavailable;
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      const failed = {
+        status: 'failed',
+        analyzedAt: new Date().toISOString(),
+        version: 'v1',
+        reason: 'GEMINI_API_KEY is not configured.',
+      };
+      call.intelligenceData = failed;
+      await this.callRepo.save(call);
+      return failed;
+    }
+
+    const transcriptText = transcripts.map((t) => `${t.speaker}: ${t.text}`).join('\n');
+    const prompt = `Analyze this travel agency phone call transcript and return ONLY valid JSON with keys:
+- summary: concise 2-3 sentence summary
+- intent: { category: "High Booking Intent"|"Interested"|"Information Seeking"|"Price Sensitive"|"Follow-up Required"|"Not Interested"|"Unclear", evidence: string }
+- objections: array of { category: string, excerpt: string, suggestedResponse: string, resolved: boolean }
+- qualityDimensions: array of { name: string, score: number (1-10), evidence: string, explanation: string }
+- suggestedActions: array of { id: string, type: "create_followup"|"send_whatsapp"|"no_action", reason: string }
+- improvementInsights: array of short strings
+
+Transcript:
+${transcriptText}`;
+
+    try {
+      const model = process.env.GEMINI_MODEL || 'gemini-2.0-flash';
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: { responseMimeType: 'application/json' },
+          }),
+        },
+      );
+      if (!res.ok) {
+        throw new Error(`Gemini HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const result = {
+        status: 'completed',
+        analyzedAt: new Date().toISOString(),
+        version: 'v1',
+        ...parsed,
+        suggestedActions: Array.isArray(parsed.suggestedActions)
+          ? parsed.suggestedActions.map((a: Record<string, unknown>, idx: number) => ({
+              id: String(a.id || `act-${idx + 1}`),
+              type: String(a.type || 'create_followup'),
+              reason: String(a.reason || ''),
+              status: 'pending',
+            }))
+          : [],
+      };
+      call.intelligenceData = result;
+      if (!call.summary && typeof parsed.summary === 'string') {
+        call.summary = parsed.summary;
+      }
+      await this.callRepo.save(call);
+      return result;
+    } catch (err) {
+      const failed = {
+        status: 'failed',
+        analyzedAt: new Date().toISOString(),
+        version: 'v1',
+        reason: (err as Error).message,
+      };
+      call.intelligenceData = failed;
+      await this.callRepo.save(call);
+      return failed;
+    }
+  }
+
+  async decideSuggestedAction(callId: string, actionId: string, decision: 'approved' | 'rejected') {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+    const intel = (call.intelligenceData || {}) as Record<string, any>;
+    const actions = Array.isArray(intel.suggestedActions) ? [...intel.suggestedActions] : [];
+    const idx = actions.findIndex((a) => a.id === actionId);
+    if (idx === -1) throw new NotFoundException('Suggested action not found');
+    actions[idx] = { ...actions[idx], status: decision, decidedAt: new Date().toISOString() };
+    call.intelligenceData = { ...intel, suggestedActions: actions };
+    await this.callRepo.save(call);
+    return { ok: true, action: actions[idx] };
+  }
+
   private async appendTranscript(
     callId: string,
     speaker: VoiceCallTranscript['speaker'],

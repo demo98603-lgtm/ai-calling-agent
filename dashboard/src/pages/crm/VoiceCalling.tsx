@@ -5,6 +5,7 @@ import { VoiceHistoryTab } from './VoiceHistoryTab';
 import { VoiceSettingsTab, type VoiceSettingsData } from './VoiceSettingsTab';
 import { VoiceCampaignsTab, type VoiceCampaignItem } from './VoiceCampaignsTab';
 import { VoiceReportsTab } from './VoiceReportsTab';
+import { VoiceConversationIntelligenceTab } from './VoiceConversationIntelligenceTab';
 import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
 
 interface VoiceCallItem {
@@ -25,7 +26,7 @@ interface VoiceCallItem {
   createdAt: string;
 }
 
-type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns' | 'reports';
+type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns' | 'reports' | 'intelligence';
 
 export const VoiceCalling: React.FC = () => {
   const [tab, setTab] = useState<TabKey>('overview');
@@ -140,7 +141,7 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       <div style={{ display: 'flex', gap: 8, marginBottom: 20, borderBottom: '1px solid #e2e8f0', paddingBottom: 8 }}>
-        {(['overview', 'live', 'history', 'settings', 'campaigns', 'reports'] as TabKey[]).map((k) => (
+        {(['overview', 'live', 'history', 'settings', 'campaigns', 'reports', 'intelligence'] as TabKey[]).map((k) => (
           <button
             key={k}
             onClick={() => setTab(k)}
@@ -199,6 +200,8 @@ export const VoiceCalling: React.FC = () => {
       )}
 
       {tab === 'reports' && <VoiceReportsTab />}
+
+      {tab === 'intelligence' && <VoiceConversationIntelligenceTab />}
 
       {selectedCall && (
         <VoiceCallDetailsModal

@@ -1,10 +1,13 @@
 import * as crypto from 'crypto';
 import { VoiceAiEngineService } from '../services/voice-ai-engine.service';
-import { VoiceCallingService } from '../services/voice-calling.service';
+import { isVoiceCallWithinWorkingHours, VoiceCallingService } from '../services/voice-calling.service';
 import { BolnaVoiceProvider } from '../providers/bolna.provider';
 import { TwilioVoiceProvider } from '../providers/twilio.provider';
 import { PlivoVoiceProvider } from '../providers/plivo.provider';
 import { VoiceCall } from '../entities/voice-call.entity';
+import { VoiceCallingController } from '../voice-calling.controller';
+import { ApiKeyRole } from '../../auth/entities/api-key.entity';
+import { REQUIRED_ROLE_KEY } from '../../auth/decorators/auth.decorators';
 
 function createMockRepo<T extends { id?: string }>(initial: T[] = []) {
   const store: T[] = [...initial];
@@ -27,6 +30,47 @@ function createMockRepo<T extends { id?: string }>(initial: T[] = []) {
 }
 
 describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
+  it('evaluates inside, before, and after working hours in the configured timezone', () => {
+    const settings = {
+      workingHoursStart: '09:00',
+      workingHoursEnd: '21:00',
+      timezone: 'Asia/Kolkata',
+    };
+
+    expect(isVoiceCallWithinWorkingHours(settings, new Date('2026-12-12T04:30:00Z'))).toBe(true);
+    expect(isVoiceCallWithinWorkingHours(settings, new Date('2026-12-12T03:29:00Z'))).toBe(false);
+    expect(isVoiceCallWithinWorkingHours(settings, new Date('2026-12-12T15:31:00Z'))).toBe(false);
+  });
+
+  it('fails closed for missing, invalid, or equal working-hours configuration', () => {
+    expect(isVoiceCallWithinWorkingHours({
+      workingHoursStart: '09:00',
+      workingHoursEnd: '21:00',
+      timezone: '',
+    }, new Date('2026-12-12T10:00:00Z'))).toBe(false);
+    expect(isVoiceCallWithinWorkingHours({
+      workingHoursStart: '09:00',
+      workingHoursEnd: '21:00',
+      timezone: 'Mars/Olympus',
+    }, new Date('2026-12-12T10:00:00Z'))).toBe(false);
+    expect(isVoiceCallWithinWorkingHours({
+      workingHoursStart: '25:00',
+      workingHoursEnd: '21:00',
+      timezone: 'Asia/Kolkata',
+    }, new Date('2026-12-12T10:00:00Z'))).toBe(false);
+    expect(isVoiceCallWithinWorkingHours({
+      workingHoursStart: '09:00',
+      workingHoursEnd: '09:00',
+      timezone: 'Asia/Kolkata',
+    }, new Date('2026-12-12T10:00:00Z'))).toBe(false);
+  });
+
+  it('restricts outbound and settings mutations to authorized API-key roles', () => {
+    expect(Reflect.getMetadata(REQUIRED_ROLE_KEY, VoiceCallingController.prototype.initiateOutbound))
+      .toBe(ApiKeyRole.OPERATOR);
+    expect(Reflect.getMetadata(REQUIRED_ROLE_KEY, VoiceCallingController.prototype.updateSettings))
+      .toBe(ApiKeyRole.ADMIN);
+  });
   const mockPackagesService = {
     list: jest.fn().mockResolvedValue({
       items: [
@@ -179,6 +223,52 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
     ).rejects.toThrow('Customer has opted out / DND enabled');
   });
 
+  it('rejects an opted-out contact', async () => {
+    const callRepo = createMockRepo<VoiceCall>();
+    const settingsRepo = createMockRepo([
+      {
+        id: 'set-1',
+        provider: 'bolna',
+        workingHoursStart: '00:00',
+        workingHoursEnd: '23:59',
+        timezone: 'UTC',
+      },
+    ]);
+    const contactsService = {
+      findById: jest.fn().mockResolvedValue({
+        id: 'c-opt-out',
+        name: 'Opted Out',
+        whatsappNumber: '919876543210',
+        tags: ['opt_out'],
+      }),
+      list: jest.fn(),
+      update: jest.fn(),
+      create: jest.fn(),
+    };
+    const service = new VoiceCallingService(
+      callRepo as never,
+      createMockRepo() as never,
+      settingsRepo as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      contactsService as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    await expect(
+      service.initiateOutboundCall({
+        phoneNumber: '+919876543210',
+        crmContactId: 'c-opt-out',
+      }),
+    ).rejects.toThrow('Customer has opted out / DND enabled');
+  });
+
   it('does not allow an outbound call to bypass working-hours restrictions', async () => {
     const callRepo = createMockRepo<VoiceCall>();
     const transcriptRepo = createMockRepo();
@@ -220,6 +310,49 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
         phoneNumber: '+919876543210',
       }),
     ).rejects.toThrow('Outbound calls are restricted outside business hours');
+  });
+
+  it('prevents repeated outbound requests while an active call exists', async () => {
+    const callRepo = createMockRepo<VoiceCall>([
+      {
+        id: 'active-call',
+        provider: 'bolna',
+        direction: 'outbound',
+        status: 'ringing',
+        phoneNumber: '+919876543210',
+        phoneE164: '+919876543210',
+        language: 'en',
+        conversationStage: 'greeting',
+      } as VoiceCall,
+    ]);
+    const settingsRepo = createMockRepo([
+      {
+        id: 'set-1',
+        provider: 'bolna',
+        workingHoursStart: '00:00',
+        workingHoursEnd: '23:59',
+        timezone: 'UTC',
+      },
+    ]);
+    const service = new VoiceCallingService(
+      callRepo as never,
+      createMockRepo() as never,
+      settingsRepo as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      { findById: jest.fn(), list: jest.fn(), update: jest.fn(), create: jest.fn() } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    await expect(
+      service.initiateOutboundCall({ phoneNumber: '+919876543210' }),
+    ).rejects.toThrow('An active outbound call already exists');
   });
 
   it('handles inbound call, CRM sync, WhatsApp share (with dedup), and webhook idempotency', async () => {

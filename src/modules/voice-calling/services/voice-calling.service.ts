@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
 import * as crypto from 'crypto';
@@ -18,6 +18,36 @@ import { TravelPackagesService } from '../../crm/services/travel-packages.servic
 import { WhatsAppCloudService } from '../../crm/services/whatsapp-cloud.service';
 import { CrmContact } from '../../crm/entities/crm-contact.entity';
 import { createLogger } from '../../../common/services/logger.service';
+
+const VALID_HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function isVoiceCallWithinWorkingHours(
+  settings: Pick<VoiceAgentSettings, 'workingHoursStart' | 'workingHoursEnd' | 'timezone'>,
+  now = new Date(),
+): boolean {
+  const start = settings.workingHoursStart?.trim();
+  const end = settings.workingHoursEnd?.trim();
+  const timezone = settings.timezone?.trim();
+  if (!VALID_HHMM.test(start || '') || !VALID_HHMM.test(end || '') || !timezone) return false;
+
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const hour = parts.find((p) => p.type === 'hour')?.value;
+    const minute = parts.find((p) => p.type === 'minute')?.value;
+    if (!hour || !minute) return false;
+    const current = `${hour.padStart(2, '0')}:${minute.padStart(2, '0')}`;
+    if (start === end) return false;
+    if (start < end) return current >= start && current <= end;
+    return current >= start || current <= end;
+  } catch {
+    return false;
+  }
+}
 
 @Injectable()
 export class VoiceCallingService {
@@ -123,13 +153,22 @@ export class VoiceCallingService {
     language?: VoiceCall['language'];
   }) {
     const settings = await this.getOrCreateSettings();
-    if (!this.isWithinWorkingHours(settings)) {
+    if (!isVoiceCallWithinWorkingHours(settings)) {
       throw new BadRequestException(
         `Outbound calls are restricted outside business hours (${settings.workingHoursStart} - ${settings.workingHoursEnd} ${settings.timezone})`,
       );
     }
 
     const phoneE164 = this.normalizePhone(params.phoneNumber);
+    for (const activeStatus of ['initiated', 'ringing'] as const) {
+      const duplicate = await this.callRepo.findOne({
+        where: { phoneE164, direction: 'outbound', status: activeStatus },
+      });
+      if (duplicate) {
+        throw new ConflictException('An active outbound call already exists for this number');
+      }
+    }
+
     const contact = params.crmContactId
       ? await this.contactsService.findById(params.crmContactId).catch(() => null)
       : await this.findCrmContactByPhone(phoneE164);
@@ -1116,9 +1155,4 @@ ${transcriptText}`;
     return this.transcriptRepo.save(row);
   }
 
-  private isWithinWorkingHours(settings: VoiceAgentSettings): boolean {
-    const now = new Date();
-    const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-    return hhmm >= settings.workingHoursStart && hhmm <= settings.workingHoursEnd;
-  }
 }

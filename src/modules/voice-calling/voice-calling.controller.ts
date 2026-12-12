@@ -2,7 +2,8 @@ import { Body, Controller, Get, Headers, Param, Post, Put, Query, Res, Unauthori
 import type { Response } from 'express';
 import * as crypto from 'crypto';
 import { ApiTags } from '@nestjs/swagger';
-import { Public } from '../auth/decorators/auth.decorators';
+import { Public, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { VoiceCallingService } from './services/voice-calling.service';
 import type { VoiceProvider } from './entities/voice-call.entity';
 import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
@@ -157,6 +158,7 @@ export class VoiceCallingController {
   }
 
   @Post('calls/outbound')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async initiateOutbound(
     @Body()
     body: {
@@ -171,11 +173,13 @@ export class VoiceCallingController {
   }
 
   @Post('calls/:id/utterance')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async processUtterance(@Param('id') id: string, @Body() body: { utterance: string; confidence?: number }) {
     return this.voiceService.processCustomerUtterance(id, body.utterance, body.confidence);
   }
 
   @Post('calls/:id/complete')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async completeCall(
     @Param('id') id: string,
     @Body() body: { status?: 'completed' | 'missed' | 'failed' | 'transferred'; durationSeconds?: number; recordingUrl?: string },
@@ -184,11 +188,13 @@ export class VoiceCallingController {
   }
 
   @Post('calls/:id/whatsapp-share')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async shareOnWhatsApp(@Param('id') id: string, @Body() body: { packageId: string }) {
     return this.voiceService.sharePackageOnWhatsApp(id, body.packageId);
   }
 
   @Post('calls/:id/transfer')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async transferCall(
     @Param('id') id: string,
     @Body() body: { targetEmployeeId: string; targetPhoneE164: string; reason?: string },
@@ -197,16 +203,19 @@ export class VoiceCallingController {
   }
 
   @Post('calls/:id/hangup')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async hangupCall(@Param('id') id: string) {
     return this.voiceService.hangupCall(id);
   }
 
   @Post('calls/:id/analyze')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async analyzeCall(@Param('id') id: string) {
     return this.voiceService.analyzeCallIntelligence(id);
   }
 
   @Post('calls/:id/actions/:actionId')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async decideAction(
     @Param('id') id: string,
     @Param('actionId') actionId: string,
@@ -221,11 +230,13 @@ export class VoiceCallingController {
   }
 
   @Put('settings')
+  @RequireRole(ApiKeyRole.ADMIN)
   async updateSettings(@Body() body: Partial<VoiceAgentSettings>) {
     return this.voiceService.updateSettings(body);
   }
 
   @Post('settings/test-gemini')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async testGemini(@Body() body: { message: string; language?: string; systemPrompt?: string }) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
@@ -261,6 +272,7 @@ export class VoiceCallingController {
   }
 
   @Post('settings/test-sarvam')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async testSarvam(@Body() body: { text: string; language?: string; speaker?: string }) {
     const apiKey = process.env.SARVAM_API_KEY;
     if (!apiKey) {
@@ -304,31 +316,37 @@ export class VoiceCallingController {
   }
 
   @Post('campaigns')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async createCampaign(@Body() body: Partial<VoiceCampaign>) {
     return this.voiceService.createCampaign(body);
   }
 
   @Post('campaigns/:id/launch')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async launchCampaign(@Param('id') id: string) {
     return this.voiceService.launchCampaign(id);
   }
 
   @Post('campaigns/:id/pause')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async pauseCampaign(@Param('id') id: string) {
     return this.voiceService.updateCampaignStatus(id, 'paused', 'Campaign Paused');
   }
 
   @Post('campaigns/:id/resume')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async resumeCampaign(@Param('id') id: string) {
     return this.voiceService.updateCampaignStatus(id, 'running', 'Campaign Resumed');
   }
 
   @Post('campaigns/:id/cancel')
+  @RequireRole(ApiKeyRole.OPERATOR)
   async cancelCampaign(@Param('id') id: string) {
     return this.voiceService.updateCampaignStatus(id, 'cancelled', 'Campaign Cancelled');
   }
 
   @Post('campaigns/:id/delete')
+  @RequireRole(ApiKeyRole.ADMIN)
   async deleteCampaign(@Param('id') id: string) {
     return this.voiceService.deleteCampaign(id);
   }

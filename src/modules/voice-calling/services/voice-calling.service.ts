@@ -1111,7 +1111,7 @@ ${transcriptText}`;
       if (this.geminiService) {
         const gRes = await this.geminiService.generateResponse({
           apiKey,
-          prompt,
+          userPrompt: prompt,
           temperature: 0.2,
           maxOutputTokens: 1024,
         });

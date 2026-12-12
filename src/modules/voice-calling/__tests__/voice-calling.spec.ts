@@ -175,9 +175,51 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       service.initiateOutboundCall({
         phoneNumber: '+919876543210',
         crmContactId: 'c-dnd',
-        bypassHoursCheck: true,
       }),
     ).rejects.toThrow('Customer has opted out / DND enabled');
+  });
+
+  it('does not allow an outbound call to bypass working-hours restrictions', async () => {
+    const callRepo = createMockRepo<VoiceCall>();
+    const transcriptRepo = createMockRepo();
+    const settingsRepo = createMockRepo([
+      {
+        id: 'set-1',
+        provider: 'bolna',
+        workingHoursStart: '00:00',
+        workingHoursEnd: '00:01',
+        timezone: 'Asia/Kolkata',
+      },
+    ]);
+    const campaignRepo = createMockRepo();
+    const webhookLogRepo = createMockRepo();
+
+    const service = new VoiceCallingService(
+      callRepo as never,
+      transcriptRepo as never,
+      settingsRepo as never,
+      campaignRepo as never,
+      webhookLogRepo as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      {
+        findById: jest.fn(),
+        list: jest.fn(),
+        update: jest.fn(),
+        create: jest.fn(),
+      } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+      { sendCloudTextMessage: jest.fn() } as never,
+    );
+
+    await expect(
+      service.initiateOutboundCall({
+        phoneNumber: '+919876543210',
+      }),
+    ).rejects.toThrow('Outbound calls are restricted outside business hours');
   });
 
   it('handles inbound call, CRM sync, WhatsApp share (with dedup), and webhook idempotency', async () => {
@@ -265,5 +307,46 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       'c-1',
       expect.objectContaining({ destination: 'Dubai', budget: 50000, leadStatus: 'qualified' }),
     );
+  });
+
+  it('neutralizes spreadsheet formulas in call history CSV exports', async () => {
+    const service = new VoiceCallingService(
+      createMockRepo<VoiceCall>() as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      createMockRepo() as never,
+      new BolnaVoiceProvider(),
+      new TwilioVoiceProvider(),
+      new PlivoVoiceProvider(),
+      aiEngine,
+      { list: jest.fn(), findById: jest.fn(), update: jest.fn(), create: jest.fn() } as never,
+      { create: jest.fn() } as never,
+      mockPackagesService as never,
+    );
+    jest.spyOn(service, 'listCalls').mockResolvedValue({
+      items: [
+        {
+          id: 'call-formula',
+          customerName: '=HYPERLINK("https://example.test")',
+          phoneNumber: '@SUM(1+1)',
+          direction: 'inbound',
+          status: 'completed',
+          language: 'en',
+          durationSeconds: 1,
+          conversationStage: 'greeting',
+          outcome: '',
+          createdAt: new Date('2026-12-12T10:00:00Z'),
+        } as VoiceCall,
+      ],
+      total: 1,
+    });
+
+    const csv = await service.exportCallsCsv({});
+
+    expect(csv).toContain('"\'=HYPERLINK(""https://example.test"")"');
+    expect(csv).toContain('"\'@SUM(1+1)"');
+    expect(csv).not.toContain('"=HYPERLINK');
+    expect(csv).not.toContain('"@SUM');
   });
 });

@@ -121,10 +121,9 @@ export class VoiceCallingService {
     employeeId?: string;
     campaignId?: string;
     language?: VoiceCall['language'];
-    bypassHoursCheck?: boolean;
   }) {
     const settings = await this.getOrCreateSettings();
-    if (!params.bypassHoursCheck && !this.isWithinWorkingHours(settings)) {
+    if (!this.isWithinWorkingHours(settings)) {
       throw new BadRequestException(
         `Outbound calls are restricted outside business hours (${settings.workingHoursStart} - ${settings.workingHoursEnd} ${settings.timezone})`,
       );
@@ -598,7 +597,11 @@ export class VoiceCallingService {
     search?: string;
   }): Promise<string> {
     const { items } = await this.listCalls({ ...filters, take: 2000, skip: 0 });
-    const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const esc = (v: unknown) => {
+      const s = String(v ?? '');
+      const neutralized = /^[=+\-@]/.test(s) ? `'${s}` : s;
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    };
     const header = ['Call ID', 'Customer Name', 'Phone Number', 'Direction', 'Status', 'Language', 'Duration (s)', 'Stage', 'Outcome', 'Date'];
     const rows = items.map((c) => [
       esc(c.id),

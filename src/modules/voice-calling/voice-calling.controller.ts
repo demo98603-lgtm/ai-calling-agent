@@ -165,7 +165,6 @@ export class VoiceCallingController {
       employeeId?: string;
       campaignId?: string;
       language?: 'en' | 'hi' | 'gu' | 'ar' | 'gu-en' | 'hi-en';
-      bypassHoursCheck?: boolean;
     },
   ) {
     return this.voiceService.initiateOutboundCall(body);

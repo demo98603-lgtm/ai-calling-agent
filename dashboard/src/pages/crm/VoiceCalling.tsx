@@ -91,7 +91,7 @@ export const VoiceCalling: React.FC = () => {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
-      body: JSON.stringify({ phoneNumber: outboundPhone.trim(), bypassHoursCheck: true }),
+      body: JSON.stringify({ phoneNumber: outboundPhone.trim() }),
     });
     if (res.ok) {
       setOutboundPhone('');

@@ -12,6 +12,7 @@ import { TwilioVoiceProvider } from '../providers/twilio.provider';
 import { PlivoVoiceProvider } from '../providers/plivo.provider';
 import { IVoiceProvider } from '../providers/voice-provider.interface';
 import { VoiceAiEngineService } from './voice-ai-engine.service';
+import { GeminiService } from '../../ai/services/gemini.service';
 import { CrmContactsService } from '../../crm/services/crm-contacts.service';
 import { CrmFollowUpsService } from '../../crm/services/crm-follow-ups.service';
 import { TravelPackagesService } from '../../crm/services/travel-packages.service';
@@ -72,6 +73,7 @@ export class VoiceCallingService {
     private readonly followUpsService: CrmFollowUpsService,
     private readonly packagesService: TravelPackagesService,
     @Optional() private readonly whatsappCloudService?: WhatsAppCloudService,
+    @Optional() private readonly geminiService?: GeminiService,
   ) {}
 
   getProvider(name?: VoiceProvider): IVoiceProvider {
@@ -1105,45 +1107,21 @@ Transcript:
 ${transcriptText}`;
 
     try {
-      const models = Array.from(
-        new Set(
-          [
-            process.env.GEMINI_MODEL,
-            'gemini-2.5-flash',
-            'gemini-2.0-flash',
-            'gemini-2.0-flash-lite',
-            'gemini-1.5-flash-latest',
-          ].filter(Boolean),
-        ),
-      ) as string[];
-      const versions = ['v1beta', 'v1'];
-      let res: globalThis.Response | null = null;
-      outer: for (const ver of versions) {
-        for (const model of models) {
-          const attempt = await fetch(
-            `https://generativelanguage.googleapis.com/${ver}/models/${model}:generateContent?key=${apiKey}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: prompt }] }],
-              }),
-            },
-          );
-          res = attempt;
-          if (attempt.ok || attempt.status !== 404) break outer;
-        }
+      let rawText = '{}';
+      if (this.geminiService) {
+        const gRes = await this.geminiService.generateResponse({
+          apiKey,
+          prompt,
+          temperature: 0.2,
+          maxOutputTokens: 1024,
+        });
+        rawText = (gRes.text || '{}')
+          .replace(/^```json\s*/i, '')
+          .replace(/```$/i, '')
+          .trim();
+      } else {
+        throw new Error('GeminiService is not available.');
       }
-      if (!res || !res.ok) {
-        throw new Error(`Gemini HTTP ${res?.status ?? 'error'}`);
-      }
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-      };
-      const rawText = (data.candidates?.[0]?.content?.parts?.[0]?.text || '{}')
-        .replace(/^```json\s*/i, '')
-        .replace(/```$/i, '')
-        .trim();
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       const result = {
         status: 'completed',

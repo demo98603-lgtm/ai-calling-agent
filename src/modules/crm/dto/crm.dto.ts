@@ -6,6 +6,7 @@ import {
   IsInt,
   IsArray,
   IsIn,
+  IsDateString,
   Min,
   Max,
   ValidateNested,
@@ -275,6 +276,14 @@ export class UpdateCrmContactDto {
   @IsOptional()
   @IsBoolean()
   optOut?: boolean;
+
+  @IsOptional()
+  @IsDateString()
+  lastContactAt?: string | null;
+
+  @IsOptional()
+  @IsString()
+  lastMessagePreview?: string | null;
 }
 
 export class AddContactActivityDto {

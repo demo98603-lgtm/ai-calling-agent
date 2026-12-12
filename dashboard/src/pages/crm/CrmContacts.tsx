@@ -34,6 +34,49 @@ const STATUS_TABS: Array<{ key: string; label: string }> = [
   { key: 'lost', label: 'Lost' },
 ];
 
+const UPDATE_CONTACT_ALLOWED_KEYS = [
+  'name',
+  'whatsappNumber',
+  'email',
+  'destination',
+  'travelStartDate',
+  'returnDate',
+  'adults',
+  'children',
+  'childrenAges',
+  'rooms',
+  'budget',
+  'currency',
+  'country',
+  'phoneCountryCode',
+  'preferredCurrency',
+  'currencyConfirmedByCustomer',
+  'tripDuration',
+  'hotelPreference',
+  'transportPreference',
+  'specialRequirements',
+  'leadStatus',
+  'source',
+  'campaign',
+  'assignedAgentId',
+  'nextFollowUpAt',
+  'internalNotes',
+  'aiEnabled',
+  'optOut',
+] as const;
+
+function pickWhitelistedContactPayload(input: Partial<CrmContact>, isUpdate: boolean): Partial<CrmContact> {
+  const out: Record<string, unknown> = {};
+  for (const key of UPDATE_CONTACT_ALLOWED_KEYS) {
+    if (!isUpdate && key === 'optOut') continue;
+    const val = (input as Record<string, unknown>)[key];
+    if (val !== undefined) {
+      out[key] = key === 'nextFollowUpAt' && val === '' ? undefined : val;
+    }
+  }
+  return out as Partial<CrmContact>;
+}
+
 export function CrmContacts() {
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -77,7 +120,10 @@ export function CrmContacts() {
   });
 
   const saveMutation = useMutation({
-    mutationFn: () => (editing ? crmApi.updateContact(editing.id, form) : crmApi.createContact(form)),
+    mutationFn: () =>
+      editing
+        ? crmApi.updateContact(editing.id, pickWhitelistedContactPayload(form, true))
+        : crmApi.createContact(pickWhitelistedContactPayload(form, false)),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['crm-contacts'] });
       setShowCreateModal(false);
@@ -236,6 +282,11 @@ export function CrmContacts() {
                         <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
                           <CrmAvatar name={c.name} pictureUrl={profilePics[contactJidForPic(c)]} />
                           <strong>{c.name}</strong>
+                          {c.optOut && (
+                            <span className="crm-badge red" style={{ fontSize: '0.68rem' }}>
+                              DND
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td>
@@ -435,12 +486,62 @@ export function CrmContacts() {
                 />
               </div>
               <div>
+                <label className="form-label">Return Date</label>
+                <input
+                  className="form-control"
+                  value={form.returnDate || ''}
+                  onChange={e => setForm({ ...form, returnDate: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="form-label">Trip Duration</label>
+                <input
+                  className="form-control"
+                  value={form.tripDuration || ''}
+                  onChange={e => setForm({ ...form, tripDuration: e.target.value })}
+                />
+              </div>
+              <div>
                 <label className="form-label">Adults</label>
                 <input
                   type="number"
                   className="form-control"
                   value={form.adults ?? 2}
                   onChange={e => setForm({ ...form, adults: Number(e.target.value) })}
+                />
+              </div>
+              <div>
+                <label className="form-label">Children</label>
+                <input
+                  type="number"
+                  className="form-control"
+                  value={form.children ?? 0}
+                  onChange={e => setForm({ ...form, children: Number(e.target.value) })}
+                />
+              </div>
+              <div>
+                <label className="form-label">Rooms</label>
+                <input
+                  type="number"
+                  className="form-control"
+                  value={form.rooms ?? ''}
+                  onChange={e => setForm({ ...form, rooms: e.target.value ? Number(e.target.value) : null })}
+                />
+              </div>
+              <div>
+                <label className="form-label">Hotel Preference</label>
+                <input
+                  className="form-control"
+                  value={form.hotelPreference || ''}
+                  onChange={e => setForm({ ...form, hotelPreference: e.target.value })}
+                />
+              </div>
+              <div>
+                <label className="form-label">Transport Preference</label>
+                <input
+                  className="form-control"
+                  value={form.transportPreference || ''}
+                  onChange={e => setForm({ ...form, transportPreference: e.target.value })}
                 />
               </div>
               <div>
@@ -456,6 +557,25 @@ export function CrmContacts() {
                     </option>
                   ))}
                 </select>
+              </div>
+              <div style={{ gridColumn: '1 / -1' }}>
+                <label className="form-label">Special Requirements</label>
+                <input
+                  className="form-control"
+                  value={form.specialRequirements || ''}
+                  onChange={e => setForm({ ...form, specialRequirements: e.target.value })}
+                />
+              </div>
+              <div style={{ gridColumn: '1 / -1', display: 'flex', alignItems: 'center', gap: 8 }}>
+                <input
+                  id="crm-contact-optout"
+                  type="checkbox"
+                  checked={Boolean(form.optOut)}
+                  onChange={e => setForm({ ...form, optOut: e.target.checked })}
+                />
+                <label htmlFor="crm-contact-optout" className="form-label" style={{ marginBottom: 0 }}>
+                  Do Not Disturb (DND / Opt-out from automated voice calls)
+                </label>
               </div>
             </div>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>

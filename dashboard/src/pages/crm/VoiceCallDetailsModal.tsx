@@ -31,6 +31,9 @@ export interface CallDetailsPayload {
     whatsappShared?: boolean;
     extractedRequirements?: Record<string, unknown>;
     recommendedPackageIds?: string[];
+    intelligenceData?: {
+      crmSync?: { status?: string; attempts?: number; lastError?: string | null; updatedAt?: string };
+    } | null;
     startedAt?: string | null;
     answeredAt?: string | null;
     endedAt?: string | null;
@@ -49,6 +52,7 @@ export interface CallDetailsPayload {
     name?: string | null;
     leadStatus?: string | null;
     source?: string | null;
+    assignedAgentId?: string | null;
     assignedEmployeeId?: string | null;
   } | null;
   agentName?: string;
@@ -386,7 +390,19 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 <div><strong>CRM Contact ID:</strong> {call.crmContactId || 'Not Linked'}</div>
                 <div><strong>Lead Status:</strong> {crmContact?.leadStatus || 'N/A'}</div>
                 <div><strong>Source:</strong> {crmContact?.source || 'N/A'}</div>
-                <div><strong>Assigned Employee:</strong> {call.assignedEmployeeId || crmContact?.assignedEmployeeId || 'Unassigned'}</div>
+                <div><strong>Assigned Employee:</strong> {call.assignedEmployeeId || crmContact?.assignedAgentId || crmContact?.assignedEmployeeId || 'Unassigned'}</div>
+                <div>
+                  <strong>CRM Sync:</strong>{' '}
+                  {call.intelligenceData?.crmSync?.status === 'failed'
+                    ? `Failed (${call.intelligenceData.crmSync.lastError || 'Retry exhausted'})`
+                    : call.intelligenceData?.crmSync?.status === 'pending'
+                      ? 'Pending'
+                      : call.intelligenceData?.crmSync?.status === 'synced'
+                        ? 'Synced'
+                        : call.crmContactId
+                          ? 'Linked'
+                          : 'Not Synced'}
+                </div>
               </div>
             </div>
 
@@ -429,14 +445,37 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 8, fontSize: 12, color: '#334155' }}>
               <div><strong>Destination:</strong> {valOrNotProvided(req.destination)}</div>
+              <div><strong>Departure City:</strong> {valOrNotProvided(req.departureCity)}</div>
               <div><strong>Travel Date:</strong> {valOrNotProvided(req.travelDate || req.travelStartDate)}</div>
+              <div>
+                <strong>Flexible Date:</strong>{' '}
+                {req.flexibleDate === true ? 'Yes (Flexible)' : req.flexibleDate === false ? 'Exact Date' : 'Not Provided'}
+              </div>
+              <div><strong>Return Date:</strong> {valOrNotProvided(req.returnDate)}</div>
               <div><strong>Days:</strong> {valOrNotProvided(req.days || req.duration)}</div>
               <div><strong>Adults:</strong> {valOrNotProvided(req.adults)}</div>
               <div><strong>Children:</strong> {valOrNotProvided(req.children)}</div>
-              <div><strong>Travellers:</strong> {valOrNotProvided(req.travellers || req.pax)}</div>
+              <div><strong>Travellers:</strong> {valOrNotProvided(req.totalTravellers || req.travellers || req.pax)}</div>
+              <div><strong>Rooms:</strong> {valOrNotProvided(req.rooms)}</div>
               <div><strong>Trip Type:</strong> {valOrNotProvided(req.tripType || req.category)}</div>
-              <div><strong>Budget:</strong> {valOrNotProvided(req.budget)}</div>
+              <div>
+                <strong>Budget:</strong>{' '}
+                {req.budget !== null && req.budget !== undefined && req.budget !== ''
+                  ? `${req.budgetCurrency || 'INR'} ${Number(req.budget).toLocaleString()}${req.budgetType ? ` (${String(req.budgetType).replace('_', ' ')})` : ''}`
+                  : 'Not Provided'}
+              </div>
               <div><strong>Hotel Pref:</strong> {valOrNotProvided(req.hotelCategory || req.hotelPreference)}</div>
+              <div><strong>Transport:</strong> {valOrNotProvided(req.transportPreference)}</div>
+              <div><strong>Flights:</strong> {valOrNotProvided(req.flightRequirements)}</div>
+              <div><strong>Special Requests:</strong> {valOrNotProvided(req.specialRequests)}</div>
+              <div>
+                <strong>Callback Date/Time:</strong>{' '}
+                {valOrNotProvided(
+                  [req.callbackDate, req.callbackTime, !req.callbackDate && !req.callbackTime ? req.callbackPreference : '']
+                    .filter(Boolean)
+                    .join(' '),
+                )}
+              </div>
             </div>
           </div>
 

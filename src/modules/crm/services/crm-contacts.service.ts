@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, Optional } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
 import { IsNull, Repository } from 'typeorm';
@@ -301,10 +301,20 @@ export class CrmContactsService {
     const oldStatus = contact.leadStatus;
     const oldAgent = contact.assignedAgentId;
 
+    const parseOptionalDate = (val: unknown, fieldName: string, current: Date | null): Date | null => {
+      if (val === undefined) return current;
+      if (val === null || val === '') return null;
+      const d = val instanceof Date ? val : new Date(String(val));
+      if (Number.isNaN(d.getTime())) {
+        throw new BadRequestException(`Invalid ${fieldName} date`);
+      }
+      return d;
+    };
+
     Object.assign(contact, {
       ...dto,
-      nextFollowUpAt:
-        dto.nextFollowUpAt !== undefined ? (dto.nextFollowUpAt ? new Date(dto.nextFollowUpAt) : null) : contact.nextFollowUpAt,
+      nextFollowUpAt: parseOptionalDate(dto.nextFollowUpAt, 'nextFollowUpAt', contact.nextFollowUpAt ?? null),
+      lastContactAt: parseOptionalDate(dto.lastContactAt, 'lastContactAt', contact.lastContactAt ?? null),
     });
 
     const saved = await this.contactRepo.save(contact);

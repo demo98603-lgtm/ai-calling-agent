@@ -1,4 +1,5 @@
 import { Injectable, Optional } from '@nestjs/common';
+import { performance } from 'perf_hooks';
 import { TravelPackagesService } from '../../crm/services/travel-packages.service';
 import { GeminiService } from '../../ai/services/gemini.service';
 import { AiSettingsService } from '../../ai/services/ai-settings.service';
@@ -16,6 +17,15 @@ export interface VoiceTurnInput {
   settings?: VoiceAgentSettings | null;
 }
 
+export type VoiceCustomerIntent =
+  | 'end_call'
+  | 'opt_out_dnd'
+  | 'callback_requested'
+  | 'follow_up_requested'
+  | 'human_handover'
+  | 'busy'
+  | 'info_request';
+
 export interface VoiceTurnOutput {
   replyText: string;
   detectedLanguage: SupportedVoiceLanguage;
@@ -25,8 +35,12 @@ export interface VoiceTurnOutput {
   selectedPackageId?: string | null;
   shouldTransferToHuman: boolean;
   transferReason?: string;
+  shouldHangup?: boolean;
+  optOutRequested?: boolean;
+  intent?: VoiceCustomerIntent;
   offerWhatsAppShare: boolean;
   outcome?: string;
+  geminiFirstTokenMs?: number | null;
   geminiMs?: number;
   usedFallbackReply?: boolean;
 }
@@ -143,6 +157,303 @@ export class VoiceAiEngineService {
     return updated;
   }
 
+  detectCallEndingIntent(
+    text: string,
+    history: VoiceCallTranscript[] = [],
+  ): {
+    shouldHangup: boolean;
+    optOutRequested: boolean;
+    intent?: VoiceCustomerIntent;
+    reason?: string;
+    outcome?: string;
+  } {
+    const lower = text.toLowerCase().trim();
+    const hasDontStopGuard = /\b(?:don't|do not|please don't|mat)\s+stop\b/i.test(lower) && !/\bstop calling\b/i.test(lower);
+    if (hasDontStopGuard) {
+      return { shouldHangup: false, optOutRequested: false };
+    }
+
+    if (
+      /\b(don't call again|do not call again|stop calling|remove my number|dnd|fari call na|call na karsho|mat call karo|call mat karna|unsubscribe)\b/i.test(
+        lower,
+      )
+    ) {
+      return {
+        shouldHangup: true,
+        optOutRequested: true,
+        intent: 'opt_out_dnd',
+        reason: 'Customer requested DND / no further calls',
+        outcome: 'DND / Opt-out requested',
+      };
+    }
+    if (
+      /\b(call cut|cut karo|cut the call|call disconnect|disconnect karo|disconnect the call|call bandh karo|hang up|phone rakho|rakho phone|call mukjo|call muki do|baad mein baat|goodbye|bye)\b/i.test(
+        lower,
+      )
+    ) {
+      return {
+        shouldHangup: true,
+        optOutRequested: false,
+        intent: 'end_call',
+        reason: 'Customer asked to end the call',
+        outcome: 'Call ended by customer',
+      };
+    }
+    if (/\b(not interested|no requirement|zaroorat nahi|nathi joiye|kuch nahi chahiye)\b/i.test(lower)) {
+      // Do not mistake destination/preference pivots ("not interested in Goa, want Dubai") for call hangup
+      const isTopicPivot = /\b(instead|rather|want|need|show me|looking for|prefer|what about|how about)\b/i.test(lower);
+      if (!isTopicPivot) {
+        return {
+          shouldHangup: true,
+          optOutRequested: false,
+          intent: 'end_call',
+          reason: 'Customer indicated not interested',
+          outcome: 'Not interested',
+        };
+      }
+    }
+    // If previous AI turn made a closing statement (no question mark) or promised specialist callback, short confirmation ends call naturally
+    const lastAi = [...history].reverse().find((h) => h.speaker === 'ai');
+    if (
+      lastAi &&
+      !/\?/.test(lastAi.text) &&
+      /\b(call karse|call kare|call back|stop|rok|thank you for your time|have a wonderful day|specialist)\b/i.test(lastAi.text) &&
+      /^(yes|ok|okay|haan|ha|theek|saras|barabar|done|yes ok and call)[\s.,!]*$/i.test(lower)
+    ) {
+      return {
+        shouldHangup: true,
+        optOutRequested: false,
+        intent: 'callback_requested',
+        reason: 'Customer confirmed closing / callback',
+        outcome: 'Callback requested',
+      };
+    }
+    return { shouldHangup: false, optOutRequested: false };
+  }
+
+  private classifyIntent(
+    reqs: Record<string, unknown>,
+    ending: { shouldHangup: boolean; optOutRequested: boolean; intent?: VoiceCustomerIntent },
+    handover: { trigger: boolean },
+  ): VoiceCustomerIntent {
+    if (ending.optOutRequested) return 'opt_out_dnd';
+    if (ending.shouldHangup) return ending.intent || 'end_call';
+    if (handover.trigger) return 'human_handover';
+    if (reqs.callbackConfirmed) return 'callback_requested';
+    if (reqs.preferredChannel === 'whatsapp' || reqs.followUpRequired) return 'follow_up_requested';
+    if (reqs.busy) return 'busy';
+    return 'info_request';
+  }
+
+  private buildClosingReply(
+    lang: SupportedVoiceLanguage,
+    optOutRequested: boolean,
+    outcome?: string,
+  ): string {
+    const isGu = lang === 'gu' || lang === 'gu-en';
+    const isHi = lang === 'hi' || lang === 'hi-en';
+    if (optOutRequested) {
+      if (isGu) return 'માફ કરશો, મેં તમારો નંબર DND માં અપડેટ કરી દીધો છે. હવે તમને અમારા તરફથી કોઈ કોલ નહીં આવે. શુભ દિન!';
+      if (isHi) return 'माफ़ कीजिए, मैंने आपका नंबर DND में अपडेट कर दिया है। अब आपको हमारी तरफ़ से कोई कॉल नहीं आएगा। नमस्ते!';
+      return 'Understood. I have marked your number as Do Not Disturb so you will not receive further calls from us. Have a good day.';
+    }
+    if (outcome === 'Not interested' || outcome === 'No requirement currently') {
+      if (isGu) return 'બરાબર, તમારો કિંમતી સમય આપવા બદલ આભાર. ભવિષ્યમાં કોઈ જરૂર હોય તો અમને ચોક્કસ જણાવજો. નમસ્તે!';
+      if (isHi) return 'जी ठीक है, अपना समय देने के लिए धन्यवाद। भविष्य में कभी कोई प्लान बने तो ज़रूर बताइएगा। नमस्ते!';
+      return 'Understood, thank you very much for your time today. Feel free to reach out anytime in the future. Goodbye!';
+    }
+    if (isGu) return 'જી બિલકુલ, મેં તમારી વિગતો નોંધી લીધી છે અને કોલ અહીં પૂર્ણ કરું છું. તમારો દિવસ શુભ રહે, નમસ્તે!';
+    if (isHi) return 'जी बिल्कुल, मैंने आपकी जानकारी नोट कर ली है और कॉल यहीं समाप्त कर रही हूँ। धन्यवाद, नमस्ते!';
+    return 'Certainly, I have noted your details and will wrap up the call here. Thank you for your time, goodbye!';
+  }
+
+  private isSimilarOrRepeatedQuestion(
+    candidate: string,
+    history: VoiceCallTranscript[],
+    reqs: Record<string, unknown> = {},
+  ): boolean {
+    const normalize = (s: string) =>
+      s
+        .toLowerCase()
+        .replace(/[^\p{L}\p{N}\s]/gu, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const recentAi = history
+      .filter((h) => h.speaker === 'ai')
+      .slice(-3)
+      .map((h) => normalize(h.text));
+    const normCand = normalize(candidate);
+    if (!normCand) return true;
+
+    const candTokens = new Set(normCand.split(' ').filter(Boolean));
+    for (const prev of recentAi) {
+      if (!prev) continue;
+      if (prev === normCand) return true;
+      const prevTokens = new Set(prev.split(' ').filter(Boolean));
+      const intersection = [...candTokens].filter((t) => prevTokens.has(t)).length;
+      const similarity = intersection / Math.max(candTokens.size, prevTokens.size, 1);
+      if (similarity >= 0.72) return true;
+    }
+
+    // Check if candidate re-asks for an already-confirmed travel requirement slot
+    const cLow = candidate.toLowerCase();
+    if (reqs.destination && /\bwhich destination|where would you like|kis destination|kya destination\b/i.test(cLow)) {
+      return true;
+    }
+    if ((reqs.adults || reqs.totalTravellers) && /\bhow many (?:people|travellers|travelers|adults)|ketla loko|kitne log\b/i.test(cLow)) {
+      return true;
+    }
+    if (reqs.budget && /\bwhat is your (?:approximate )?budget|kitna budget|ketlu rakhwu\b/i.test(cLow)) {
+      return true;
+    }
+    return false;
+  }
+
+  private buildContextualFallbackReply(
+    lang: SupportedVoiceLanguage,
+    reqs: Record<string, unknown>,
+    altFallback?: string,
+  ): string {
+    if (altFallback) return altFallback;
+    const isGu = lang === 'gu' || lang === 'gu-en';
+    const isHi = lang === 'hi' || lang === 'hi-en';
+    const dest = typeof reqs.destination === 'string' ? reqs.destination : '';
+    if (dest && !reqs.days) {
+      if (isGu) return `${dest} માટે સમજી ગયો! તમે કેટલા દિવસની ટ્રિપ પ્લાન કરી રહ્યા છો?`;
+      if (isHi) return `${dest} के लिए नोट कर लिया है! आप कितने दिनों का ट्रिप प्लान कर रहे हैं?`;
+      return `Got it for ${dest}. How many days are you planning to stay?`;
+    }
+    if (dest && !reqs.budget) {
+      if (isGu) return `${dest} માટે અંદાજે બજેટ કેટલું વિચાર્યું છે?`;
+      if (isHi) return `${dest} के लिए आपका अनुमानित बजट कितना रहेगा?`;
+      return `Understood for ${dest}. Do you have an approximate budget in mind?`;
+    }
+    if (isGu) return 'બરાબર, મેં તમારી વિગતો અપડેટ કરી લીધી છે. આગળ બીજું કંઈ ખાસ ઉમેરવું છે?';
+    if (isHi) return 'जी, मैंने आपकी जानकारी अपडेट कर ली है। क्या आप इसमें कुछ और जोड़ना चाहेंगे?';
+    return 'Got it, I have updated those details for you. Is there anything else you would like to include?';
+  }
+
+  private preventRepetition(
+    candidate: string,
+    history: VoiceCallTranscript[],
+    lang: SupportedVoiceLanguage,
+    altFallback?: string,
+    reqs: Record<string, unknown> = {},
+  ): string {
+    if (!this.isSimilarOrRepeatedQuestion(candidate, history, reqs)) {
+      return candidate;
+    }
+    return this.buildContextualFallbackReply(lang, reqs, altFallback);
+  }
+
+  private async preventRepetitionWithRegen(opts: {
+    candidate: string;
+    utterance: string;
+    history: VoiceCallTranscript[];
+    lang: SupportedVoiceLanguage;
+    reqs: Record<string, unknown>;
+    apiKey?: string;
+    systemPrompt?: string;
+    altFallback?: string;
+  }): Promise<string> {
+    if (!this.isSimilarOrRepeatedQuestion(opts.candidate, opts.history, opts.reqs)) {
+      return opts.candidate;
+    }
+    // Attempt at most ONE context-aware regeneration when Gemini is available
+    if (opts.apiKey && this.geminiService && opts.systemPrompt) {
+      try {
+        const regen = await this.geminiService.generateResponse({
+          apiKey: opts.apiKey,
+          systemPrompt: `${opts.systemPrompt}\nCRITICAL: Your previous draft "${opts.candidate}" repeated recent phrasing or already-known details. Generate ONE fresh, natural, concise sentence (under 22 words) responding specifically to "${opts.utterance}" without repeating previous wording.`,
+          history: opts.history.slice(-6).map((h) => ({
+            role: h.speaker === 'customer' ? 'user' : 'model',
+            text: h.text,
+          })),
+          message: opts.utterance,
+          temperature: 0.55,
+          maxTokens: 110,
+          timeoutMs: 2200,
+        });
+        const regenText = regen.text?.trim();
+        if (regenText && !this.isSimilarOrRepeatedQuestion(regenText, opts.history, opts.reqs)) {
+          return regenText;
+        }
+      } catch {
+        // Fall through cleanly to concise contextual fallback
+      }
+    }
+    return this.buildContextualFallbackReply(opts.lang, opts.reqs, opts.altFallback);
+  }
+
+  private normalizeSpokenNumbers(text: string): string {
+    const preNormalized = text.replace(
+      /\b(do|be|char)\s+(sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|din|divas|log|loko|people|persons|members|adults?|child(?:ren)?|kids?|rooms?|days?|nights?|baje|vage)\b/gi,
+      (_m, numWord, suffix) => {
+        const w = String(numWord).toLowerCase();
+        const val = w === 'char' ? '4' : '2';
+        return `${val} ${suffix}`;
+      },
+    );
+
+    const units: Record<string, number> = {
+      zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9,
+      ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
+      seventeen: 17, eighteen: 18, nineteen: 19,
+      ek: 1, tran: 3, panch: 5, chha: 6, saat: 7, aath: 8, nau: 9, das: 10,
+      teen: 3,
+    };
+    const tens: Record<string, number> = {
+      twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90,
+      bees: 20, tees: 30, chalis: 40, pachas: 50, saath: 60, sattar: 70, assi: 80, nabbe: 90,
+    };
+    const scales: Record<string, number> = {
+      hundred: 100, sau: 100,
+      thousand: 1000, hajar: 1000, hazaar: 1000,
+      lakh: 100000, lakhs: 100000, lac: 100000, lacs: 100000,
+      crore: 10000000,
+    };
+
+    const wordPattern =
+      '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|ek|tran|panch|chha|saat|aath|nau|das|teen|bees|tees|chalis|pachas|saath|sattar|assi|nabbe|hundred|sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|\\d+(?:\\.\\d+)?)';
+    const seqRegex = new RegExp(`\\b(${wordPattern}(?:[\\s-]+${wordPattern})*)\\b`, 'gi');
+
+    return preNormalized.replace(seqRegex, (full) => {
+      const tokens = full.toLowerCase().split(/[\s-]+/).filter(Boolean);
+      const hasWordNumber = tokens.some((t) => !(t in scales) && (t in units || t in tens));
+      const hasScale = tokens.some((t) => t in scales);
+      if (!hasWordNumber && !hasScale) return full;
+
+      let total = 0;
+      let current = 0;
+      let parsedAny = false;
+
+      for (const tok of tokens) {
+        if (/^\d+(?:\.\d+)?$/.test(tok)) {
+          current += Number(tok);
+          parsedAny = true;
+        } else if (tok in units) {
+          current += units[tok];
+          parsedAny = true;
+        } else if (tok in tens) {
+          current += tens[tok];
+          parsedAny = true;
+        } else if (tok in scales) {
+          const s = scales[tok];
+          if (s === 100) {
+            current = (current || 1) * 100;
+          } else {
+            total += (current || 1) * s;
+            current = 0;
+          }
+          parsedAny = true;
+        }
+      }
+      if (!parsedAny) return full;
+      const value = total + current;
+      return Number.isFinite(value) ? String(value) : full;
+    });
+  }
+
   detectHandoverTrigger(text: string): { trigger: boolean; reason?: string } {
     const lower = text.toLowerCase();
     if (
@@ -159,31 +470,189 @@ export class VoiceAiEngineService {
   extractRequirementsFromText(
     text: string,
     existing: Record<string, unknown> = {},
+    history: VoiceCallTranscript[] = [],
   ): Record<string, unknown> {
-    const updated = { ...existing };
-    const lower = text.toLowerCase();
+    const updated: Record<string, unknown> = { ...existing };
+    const normalized = this.normalizeSpokenNumbers(text);
+    const lower = normalized.toLowerCase();
 
-    const destMatch = lower.match(
-      /\b(dubai|singapore|kashmir|europe|bali|thailand|maldives|goa|kerala|manali|shimla|switzerland|paris|london|abu dhabi)\b/i,
-    );
-    if (destMatch) {
-      updated.destination = destMatch[1].charAt(0).toUpperCase() + destMatch[1].slice(1).toLowerCase();
+    const nameStopWords = new Set([
+      'planning', 'looking', 'calling', 'travelling', 'traveling', 'travel', 'interested', 'busy',
+      'ok', 'okay', 'fine', 'good', 'sorry', 'not', 'trying', 'booking', 'searching', 'asking',
+      'from', 'here', 'going', 'speaking', 'want', 'need', 'actually', 'very', 'sure', 'tamne',
+      'tamaru', 'bolu', 'karu', 'chhu', 'hoon', 'hai', 'just', 'still', 'also', 'calling', 'happy',
+      'glad', 'ready', 'getting', 'making', 'telling', 'free', 'available',
+    ]);
+    const nameMatch = text.match(/\b(?:my name is|this is|i am|i'm|myself|mera naam|mara naam|hu)\s+([a-zA-Z]{2,20})(?:\s+([a-zA-Z]{2,20}))?/i);
+    if (nameMatch) {
+      const first = nameMatch[1];
+      const second = nameMatch[2];
+      if (!nameStopWords.has(first.toLowerCase())) {
+        const cleanParts = [first];
+        if (second && !nameStopWords.has(second.toLowerCase()) && !/^(bolu|hoon|calling|from|here|speaking)$/i.test(second)) {
+          cleanParts.push(second);
+        }
+        updated.customerName = cleanParts
+          .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+          .join(' ');
+      }
     }
 
-    const budgetMatch = lower.match(/(?:under|budget|around|rs\.?|inr|₹)\s*(\d[\d,]*)\s*(k|lakh|lakhs)?/i);
+    const destMatches = Array.from(
+      lower.matchAll(
+        /\b(dubai|singapore|kashmir|europe|bali|thailand|maldives|goa|kerala|manali|shimla|switzerland|paris|london|abu dhabi|sri lanka|vietnam|malaysia|mauritius|ladakh|rajasthan|andaman|chardham|kedarnath)\b/gi,
+      ),
+    );
+    if (destMatches.length > 0) {
+      const chosenDest = destMatches[destMatches.length - 1][1];
+      updated.destination = chosenDest
+        .split(' ')
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+        .join(' ');
+    }
+
+    const fromMatch = lower.match(/\bfrom\s+([a-z]{3,20})\b/i);
+    if (
+      fromMatch &&
+      !/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec|tomorrow|today|\d)\b/i.test(
+        fromMatch[1],
+      )
+    ) {
+      updated.departureCity = fromMatch[1].charAt(0).toUpperCase() + fromMatch[1].slice(1).toLowerCase();
+    }
+
+    const monthNames =
+      '(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)';
+    const dateTokenRegex = new RegExp(
+      `\\b(\\d{1,2}(?:st|nd|rd|th)?\\s+${monthNames}|${monthNames}(?:\\s+\\d{1,2}(?:st|nd|rd|th)?)?|\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?)\\b`,
+      'i',
+    );
+    const returnMatch = normalized.match(
+      new RegExp(
+        `(?:\\bto\\b|\\btill\\b|\\buntil\\b|\\breturn(?:ing)?(?:\\s+on)?\\b)\\s+(${monthNames}\\s+\\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}(?:st|nd|rd|th)?\\s+${monthNames}|\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?)`,
+        'i',
+      ),
+    );
+    if (returnMatch) {
+      updated.returnDate = returnMatch[1].trim();
+    }
+
+    const dateTextForStart = returnMatch ? normalized.replace(returnMatch[0], ' ') : normalized;
+    const monthMatch = dateTextForStart.match(dateTokenRegex);
+    const flexCue = /\b(flexible|approx|around|anytime|end of|start of|first week|mid)\b/i.test(lower);
+    if (monthMatch) {
+      updated.travelStartDate = monthMatch[1].trim();
+      const hasExactDay = /\d/.test(monthMatch[1]);
+      updated.flexibleDate = !hasExactDay || flexCue;
+    } else if (/\b(next month|next week|this weekend|diwali|summer|winter|holi)\b/i.test(lower)) {
+      updated.travelStartDate = lower.match(/\b(next month|next week|this weekend|diwali|summer|winter|holi)\b/i)?.[0];
+      updated.flexibleDate = true;
+    }
+
+    const budgetMatch =
+      lower.match(
+        /(?:under|budget(?:\s+(?:is|of|around))?|around|upto|up\s+to|approx(?:imately)?|rs\.?|inr|usd|aed|eur|gbp|\$|₹)\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|lac|rupees|inr|dollars?|usd|aed)?\b/i,
+      ) ||
+      lower.match(/\b(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|lac|rupees|dollars?|usd|aed)\b/i) ||
+      lower.match(/\b(\d[\d,]{3,})\b()/i);
     if (budgetMatch) {
       let amount = Number(budgetMatch[1].replace(/,/g, ''));
       const unit = (budgetMatch[2] || '').toLowerCase();
       if (unit === 'k') amount *= 1000;
-      if (unit.startsWith('lakh')) amount *= 100000;
-      if (Number.isFinite(amount) && amount > 0) updated.budget = amount;
+      if (unit.startsWith('lakh') || unit === 'lac') amount *= 100000;
+      const isLikelyYear = !unit && amount >= 2020 && amount <= 2035 && !/\b(budget|under|rs|inr|rupees|usd|aed|\$|₹)\b/i.test(lower);
+      if (!isLikelyYear && Number.isFinite(amount) && amount >= 500) {
+        updated.budget = Math.round(amount);
+        if (/\b(usd|dollars?)\b|\$/i.test(lower) || unit === 'usd' || unit.startsWith('dollar')) {
+          updated.budgetCurrency = 'USD';
+        } else if (/\b(aed|dirhams?)\b/i.test(lower) || unit === 'aed') {
+          updated.budgetCurrency = 'AED';
+        } else {
+          updated.budgetCurrency = 'INR';
+        }
+        if (/\b(per person|per head|each|pp|har ek|vyakti)\b/i.test(lower)) {
+          updated.budgetType = 'per_person';
+        } else if (/\b(total|overall|combined|all together|whole family|sab milake|package budget)\b/i.test(lower)) {
+          updated.budgetType = 'total';
+        }
+      }
     }
 
-    const peopleMatch = lower.match(/(\d+)\s*(?:people|persons|adults|members|pax|log)/i);
-    if (peopleMatch) updated.adults = Number(peopleMatch[1]);
+    const adultsMatch = lower.match(/(\d+)\s*(?:adults?)\b/i);
+    const childrenMatch = lower.match(/(\d+)\s*(?:child|children|kids?)\b/i);
+    const peopleMatch = lower.match(/(\d+)\s*(?:people|persons|members|pax|travellers?|travelers?|log|loko)\b/i);
+    if (adultsMatch) {
+      updated.adults = Number(adultsMatch[1]);
+    } else if (peopleMatch) {
+      const cnt = Number(peopleMatch[1]);
+      updated.totalTravellers = cnt;
+      updated.adults = cnt;
+    }
+    if (childrenMatch) {
+      updated.children = Number(childrenMatch[1]);
+      updated.totalTravellers = (Number(updated.adults || 0) || 0) + Number(childrenMatch[1]);
+    } else if (adultsMatch && !peopleMatch) {
+      updated.totalTravellers = Number(adultsMatch[1]) + (Number(updated.children || 0) || 0);
+    }
 
-    const daysMatch = lower.match(/(\d+)\s*(?:days|day|nights|night|din)/i);
+    const roomsMatch = lower.match(/(\d+)\s*(?:rooms?|suites?)\b/i);
+    if (roomsMatch) updated.rooms = Number(roomsMatch[1]);
+
+    const daysMatch = lower.match(/(\d+)\s*(?:days|day|din|divas)/i) || lower.match(/(\d+)\s*(?:nights|night)/i);
     if (daysMatch) updated.days = Number(daysMatch[1]);
+
+    if (/\b(3\s*star|4\s*star|5\s*star|luxury|resort|budget hotel|standard hotel|deluxe)\b/i.test(lower)) {
+      updated.hotelPreference = lower.match(/\b(3\s*star|4\s*star|5\s*star|luxury|resort|budget hotel|standard hotel|deluxe)\b/i)?.[0];
+    }
+    if (/\b(without flight|no flight|exclude flight)\b/i.test(lower)) {
+      updated.flightRequirements = 'Without flights';
+    } else if (/\b(with flight|flights?|air ticket|airfare)\b/i.test(lower)) {
+      updated.flightRequirements = 'Flights requested';
+    }
+    if (/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i.test(lower)) {
+      updated.transportPreference = lower.match(/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i)?.[0];
+    }
+
+    const reqHits = text.match(
+      /\b(jain\s+food|vegetarian|veg\s+meals?|non[- ]?veg|honeymoon\s+decor|anniversary\s+cake|early\s+check[- ]?in|late\s+check[- ]?out|wheelchair|senior\s+citizen|visa\s+assistance|photoshoot|scuba|sea\s+view|pool\s+villa)\b/gi,
+    );
+    if (reqHits && reqHits.length > 0) {
+      const priorReqs =
+        typeof updated.specialRequests === 'string' && updated.specialRequests
+          ? updated.specialRequests.split(',').map((s) => s.trim()).filter(Boolean)
+          : [];
+      const mergedSpecial = Array.from(new Set([...priorReqs, ...reqHits.map((r) => r.trim())]));
+      updated.specialRequests = mergedSpecial.join(', ');
+    }
+
+    const callbackCue =
+      /\b(callback|call\s+me\s+back|call\s+later|call\s+me|please\s+call|schedule\s+(?:a\s+)?call|call\s+tomorrow|kal\s+call|kale\s+call|kale\s+phone|call\s+at)\b/i.test(
+        lower,
+      );
+    const hasCallbackTimeOrDate =
+      /\b(tomorrow|kal|kale|today|aaj|\d{1,2}(?::\d{2})?\s*(?:am|pm|vage|baje)|morning|afternoon|evening)\b/i.test(lower);
+    const lastAiAskedCallback = Boolean(
+      [...history].reverse().find((h) => h.speaker === 'ai' && /\b(callback|call back|convenient time|what time|kayo samay|kaunsa samay)\b/i.test(h.text)),
+    );
+    const negatedCall = /\b(don't call|do not call|stop calling|mat call|call na)\b/i.test(lower);
+
+    if (!negatedCall && (callbackCue || (hasCallbackTimeOrDate && /\b(call|phone|time|samay)\b/i.test(lower)) || (lastAiAskedCallback && hasCallbackTimeOrDate))) {
+      const datePart = text.match(
+        /\b(tomorrow|kal|kale|today|aaj|monday|tuesday|wednesday|thursday|friday|saturday|sunday|\d{1,2}\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec))\b/i,
+      )?.[0];
+      const timePart = text.match(
+        /\b(\d{1,2}(?::\d{2})?\s*(?:am|pm|vage|baje)|morning|afternoon|evening|subah|shaam|dopahar|sanj)\b/i,
+      )?.[0];
+      if (datePart) updated.callbackDate = datePart.trim();
+      if (timePart) updated.callbackTime = timePart.trim();
+      if (datePart || timePart) {
+        updated.callbackTimezone = 'Asia/Kolkata';
+        updated.followUpRequired = true;
+        if (callbackCue || (lastAiAskedCallback && (datePart || timePart))) {
+          updated.callbackConfirmed = true;
+        }
+      }
+    }
 
     if (/\b(honeymoon|couple)\b/i.test(lower)) updated.tripType = 'Honeymoon Packages';
     else if (/\b(family)\b/i.test(lower)) updated.tripType = 'Family Packages';
@@ -225,21 +694,55 @@ export class VoiceAiEngineService {
       return this.processBdeTurn({ ...input, settings }, detectedLanguage);
     }
 
-    const handover = this.detectHandoverTrigger(utterance);
+    const mergedReqs = this.extractRequirementsFromText(
+      utterance,
+      {
+        ...(call.extractedRequirements || {}),
+        ...(contact?.destination ? { destination: contact.destination } : {}),
+        ...(contact?.budget ? { budget: contact.budget } : {}),
+        ...(contact?.adults ? { adults: contact.adults } : {}),
+      },
+      history,
+    );
 
-    const mergedReqs = this.extractRequirementsFromText(utterance, {
-      ...(call.extractedRequirements || {}),
-      ...(contact?.destination ? { destination: contact.destination } : {}),
-      ...(contact?.budget ? { budget: contact.budget } : {}),
-      ...(contact?.adults ? { adults: contact.adults } : {}),
-    });
+    const ending = this.detectCallEndingIntent(utterance, history);
+    const handover = this.detectHandoverTrigger(utterance);
+    const intent = this.classifyIntent(mergedReqs, ending, handover);
+
+    if (ending.shouldHangup) {
+      const closingRaw = this.buildClosingReply(detectedLanguage, ending.optOutRequested, ending.outcome);
+      const replyText = this.preventRepetition(closingRaw, history, detectedLanguage, closingRaw, mergedReqs);
+      return {
+        replyText,
+        detectedLanguage,
+        nextStage: 'completed',
+        extractedRequirements: mergedReqs,
+        recommendedPackages: [],
+        selectedPackageId: call.selectedPackageId,
+        shouldTransferToHuman: false,
+        shouldHangup: true,
+        optOutRequested: ending.optOutRequested,
+        intent,
+        offerWhatsAppShare: false,
+        outcome: ending.outcome,
+        geminiFirstTokenMs: null,
+        geminiMs: 0,
+        usedFallbackReply: false,
+      };
+    }
 
     const packages = await this.searchMatchingPackages(mergedReqs);
 
     if (handover.trigger) {
+      const handoverText = this.preventRepetition(
+        'Certainly, I am transferring you to our senior travel executive right away and sharing your details so you do not have to repeat anything.',
+        history,
+        detectedLanguage,
+        'I am connecting you to our travel specialist right now.',
+        mergedReqs,
+      );
       return {
-        replyText:
-          'Certainly, I am transferring you to our senior travel executive right away and sharing your details so you do not have to repeat anything.',
+        replyText: handoverText,
         detectedLanguage,
         nextStage: 'handover',
         extractedRequirements: mergedReqs,
@@ -247,7 +750,12 @@ export class VoiceAiEngineService {
         selectedPackageId: call.selectedPackageId,
         shouldTransferToHuman: true,
         transferReason: handover.reason,
+        shouldHangup: false,
+        intent,
         offerWhatsAppShare: false,
+        geminiFirstTokenMs: null,
+        geminiMs: 0,
+        usedFallbackReply: false,
       };
     }
 
@@ -257,8 +765,9 @@ export class VoiceAiEngineService {
     // Try Gemini if configured
     const apiKey = await this.resolveGeminiApiKey();
     if (apiKey && this.geminiService) {
+      const geminiStart = performance.now();
       try {
-        const systemPrompt = this.buildSystemPrompt(detectedLanguage, nextStage, mergedReqs, packages, contact);
+        const systemPrompt = this.buildSystemPrompt(detectedLanguage, nextStage, mergedReqs, packages, contact, history);
         const geminiRes = await this.geminiService.generateResponse({
           apiKey,
           systemPrompt,
@@ -267,20 +776,35 @@ export class VoiceAiEngineService {
             text: h.text,
           })),
           message: utterance,
-          temperature: 0.5,
-          maxTokens: 220,
-          timeoutMs: 6000,
+          temperature: 0.4,
+          maxTokens: 150,
+          timeoutMs: 3500,
         });
         if (geminiRes.text?.trim()) {
+          const safeReply = await this.preventRepetitionWithRegen({
+            candidate: geminiRes.text.trim(),
+            utterance,
+            history,
+            lang: detectedLanguage,
+            reqs: mergedReqs,
+            apiKey,
+            systemPrompt,
+          });
+          const geminiMs = Math.round((performance.now() - geminiStart) * 100) / 100;
           return {
-            replyText: geminiRes.text.trim(),
+            replyText: safeReply,
             detectedLanguage,
             nextStage,
             extractedRequirements: mergedReqs,
             recommendedPackages: packages,
             selectedPackageId: packages[0]?.id || call.selectedPackageId,
             shouldTransferToHuman: false,
+            shouldHangup: false,
+            intent,
             offerWhatsAppShare,
+            geminiFirstTokenMs: null,
+            geminiMs,
+            usedFallbackReply: false,
           };
         }
       } catch {
@@ -288,7 +812,8 @@ export class VoiceAiEngineService {
       }
     }
 
-    const replyText = this.buildDeterministicReply(detectedLanguage, mergedReqs, packages, offerWhatsAppShare);
+    const rawDeterministic = this.buildDeterministicReply(detectedLanguage, mergedReqs, packages, offerWhatsAppShare);
+    const replyText = this.preventRepetition(rawDeterministic, history, detectedLanguage, undefined, mergedReqs);
     return {
       replyText,
       detectedLanguage,
@@ -297,7 +822,12 @@ export class VoiceAiEngineService {
       recommendedPackages: packages,
       selectedPackageId: packages[0]?.id || call.selectedPackageId,
       shouldTransferToHuman: false,
+      shouldHangup: false,
+      intent,
       offerWhatsAppShare,
+      geminiFirstTokenMs: null,
+      geminiMs: 0,
+      usedFallbackReply: true,
     };
   }
 
@@ -359,6 +889,7 @@ export class VoiceAiEngineService {
     reqs: Record<string, unknown>,
     packages: TravelPackage[],
     contact?: CrmContact | null,
+    history: VoiceCallTranscript[] = [],
   ): string {
     const pkgContext = packages
       .map(
@@ -371,10 +902,12 @@ export class VoiceAiEngineService {
       'You are Aarav, a warm, experienced travel consultant at Jainam Tours & Travellers.',
       'If asked whether you are AI, answer honestly. Never impersonate a human.',
       `Speak naturally in ${lang} (1-2 short conversational sentences, max 25 words total).`,
-      'NEVER repeat greetings if conversation history already exists.',
-      'NEVER ask for information already present in Collected requirements below.',
+      history.length > 0
+        ? 'Greeting was already spoken earlier. NEVER repeat greetings or repeat the exact same reassurance phrase from earlier turns.'
+        : 'Keep opening warm and brief.',
+      'NEVER ask for information already present in Collected requirements below (destination, travelStartDate, days, adults, children, budget, departureCity, hotelPreference, transportPreference, callbackTime).',
       'First briefly acknowledge what the customer just said, then ask only ONE natural follow-up question or answer their question.',
-      'If the customer changes destination/budget, adapt smoothly.',
+      'If the customer updates a requirement (for example changing group size or budget), accept the latest value smoothly without re-asking.',
       `Current stage: ${stage}.`,
       `Known CRM customer: ${contact ? `${contact.name} (${contact.leadStatus})` : 'New caller'}.`,
       `Collected requirements: ${JSON.stringify(reqs)}.`,
@@ -399,9 +932,10 @@ export class VoiceAiEngineService {
     }
 
     if (!reqs.days) {
-      if (isGu) return `Bahuj saras, ${reqs.destination}! Tamne ketla divas ni trip plan karvi chhe?`;
-      if (isHi) return `Bahut badhiya, ${reqs.destination}! Aap kitne din ki trip plan kar rahe hain?`;
-      return `Great choice, ${reqs.destination}! How many days are you planning for your trip?`;
+      const dateAck = reqs.travelStartDate ? ` for ${reqs.travelStartDate}` : '';
+      if (isGu) return `Bahuj saras, ${reqs.destination}${reqs.travelStartDate ? ` (${reqs.travelStartDate})` : ''}! Tamne ketla divas ni trip plan karvi chhe?`;
+      if (isHi) return `Bahut badhiya, ${reqs.destination}${reqs.travelStartDate ? ` (${reqs.travelStartDate})` : ''}! Aap kitne din ki trip plan kar rahe hain?`;
+      return `Lovely, ${reqs.destination}${dateAck}! How many days are you planning for your trip?`;
     }
 
     if (!reqs.adults) {
@@ -440,6 +974,30 @@ export class VoiceAiEngineService {
   ): Promise<VoiceTurnOutput> {
     const { call, utterance, history, contact, settings } = input;
     const mergedReqs = this.extractBdeRequirements(utterance, call.extractedRequirements || {});
+    const ending = this.detectCallEndingIntent(utterance, history);
+    const intent = this.classifyIntent(mergedReqs, ending, { trigger: false });
+    if (ending.shouldHangup) {
+      const closingRaw = this.buildClosingReply(detectedLanguage, ending.optOutRequested, ending.outcome);
+      const replyText = this.preventRepetition(closingRaw, history, detectedLanguage, closingRaw, mergedReqs);
+      return {
+        replyText,
+        detectedLanguage,
+        nextStage: 'completed',
+        extractedRequirements: mergedReqs,
+        recommendedPackages: [],
+        selectedPackageId: null,
+        shouldTransferToHuman: false,
+        shouldHangup: true,
+        optOutRequested: ending.optOutRequested,
+        intent,
+        offerWhatsAppShare: false,
+        outcome: ending.outcome,
+        geminiFirstTokenMs: null,
+        geminiMs: 0,
+        usedFallbackReply: false,
+      };
+    }
+
     const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
     const customPrompt = typeof extra.systemPrompt === 'string' && extra.systemPrompt.trim() ? extra.systemPrompt.trim() : null;
 
@@ -462,7 +1020,7 @@ export class VoiceAiEngineService {
     const apiKey = await this.resolveGeminiApiKey();
 
     if (apiKey && this.geminiService) {
-      const geminiStart = Date.now();
+      const geminiStart = performance.now();
       try {
         const systemPrompt = this.buildBdeSystemPrompt(
           detectedLanguage,
@@ -484,18 +1042,30 @@ export class VoiceAiEngineService {
           maxTokens: 120,
           timeoutMs: 3500,
         });
-        const geminiMs = Date.now() - geminiStart;
         if (geminiRes.text?.trim()) {
+          const safeReply = await this.preventRepetitionWithRegen({
+            candidate: geminiRes.text.trim(),
+            utterance,
+            history,
+            lang: detectedLanguage,
+            reqs: mergedReqs,
+            apiKey,
+            systemPrompt,
+          });
+          const geminiMs = Math.round((performance.now() - geminiStart) * 100) / 100;
           return {
-            replyText: geminiRes.text.trim(),
+            replyText: safeReply,
             detectedLanguage,
             nextStage,
             extractedRequirements: mergedReqs,
             recommendedPackages: [],
             selectedPackageId: null,
             shouldTransferToHuman: false,
+            shouldHangup: false,
+            intent,
             offerWhatsAppShare,
             outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+            geminiFirstTokenMs: null,
             geminiMs,
             usedFallbackReply: false,
           };
@@ -505,7 +1075,8 @@ export class VoiceAiEngineService {
       }
     }
 
-    const replyText = this.buildBdeDeterministicReply(detectedLanguage, utterance, mergedReqs, history);
+    const rawReply = this.buildBdeDeterministicReply(detectedLanguage, utterance, mergedReqs, history);
+    const replyText = this.preventRepetition(rawReply, history, detectedLanguage, undefined, mergedReqs);
     return {
       replyText,
       detectedLanguage,
@@ -514,8 +1085,11 @@ export class VoiceAiEngineService {
       recommendedPackages: [],
       selectedPackageId: null,
       shouldTransferToHuman: false,
+      shouldHangup: false,
+      intent,
       offerWhatsAppShare,
       outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+      geminiFirstTokenMs: null,
       geminiMs: 0,
       usedFallbackReply: true,
     };

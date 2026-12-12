@@ -70,6 +70,16 @@ interface OverviewData {
     scheduledAt: string;
     notes?: string | null;
   }>;
+  latencyTelemetry?: {
+    source: 'live_call' | 'test';
+    measuredTurns: number;
+    successfulCalls: number;
+    avgMs: number;
+    medianMs: number;
+    p90Ms: number;
+    p95Ms: number;
+    maxMs: number;
+  };
 }
 
 interface Props {
@@ -450,6 +460,29 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {data && (
+        <div style={{ padding: 16, borderRadius: 10, border: '1px solid #e2e8f0', background: '#fff' }}>
+          <h3 style={{ margin: '0 0 8px', fontSize: 16, color: '#0f172a' }}>
+            Live Call Server Turn Telemetry (Twilio HTTP Webhook)
+          </h3>
+          {!data.latencyTelemetry || data.latencyTelemetry.measuredTurns === 0 ? (
+            <div style={{ fontSize: 13, color: '#64748b' }}>
+              No live call turns recorded in this server session yet (test metrics are excluded).
+            </div>
+          ) : (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, fontSize: 13 }}>
+              <div><strong>Measured Turns:</strong> {data.latencyTelemetry.measuredTurns}</div>
+              <div><strong>Successful Calls:</strong> {data.latencyTelemetry.successfulCalls}</div>
+              <div><strong>Average:</strong> {Math.round(data.latencyTelemetry.avgMs)} ms</div>
+              <div><strong>Median:</strong> {Math.round(data.latencyTelemetry.medianMs)} ms</div>
+              <div><strong>p90:</strong> {Math.round(data.latencyTelemetry.p90Ms)} ms</div>
+              <div><strong>p95:</strong> {Math.round(data.latencyTelemetry.p95Ms)} ms</div>
+              <div><strong>Max:</strong> {Math.round(data.latencyTelemetry.maxMs)} ms</div>
+            </div>
+          )}
         </div>
       )}
     </div>

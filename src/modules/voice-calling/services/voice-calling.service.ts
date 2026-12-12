@@ -50,9 +50,94 @@ export function isVoiceCallWithinWorkingHours(
   }
 }
 
+export interface VoiceLatencySample {
+  callSid: string;
+  turnNumber: number;
+  sttDurationMs: number;
+  geminiFirstTokenMs: number | null;
+  geminiDurationMs: number;
+  ttsFirstAudioMs: number | null;
+  ttsDurationMs: number;
+  audioDeliveryMs: number;
+  totalResponseOnsetMs: number;
+  provider: string;
+  model?: string;
+  speaker?: string;
+  language: string;
+  retryCount: number;
+  deduplicated: boolean;
+  fallbackReason?: string;
+  shouldHangup?: boolean;
+  source: 'live_call' | 'test';
+  recordedAt: string;
+}
+
 @Injectable()
 export class VoiceCallingService {
   private readonly logger = createLogger('VoiceCallingService');
+  private readonly callLocks = new Map<string, Promise<unknown>>();
+  private readonly pendingCrmSyncs = new Map<string, Promise<void>>();
+  private readonly latencySamples: VoiceLatencySample[] = [];
+
+  recordLatencyMetric(sample: VoiceLatencySample): void {
+    this.latencySamples.push(sample);
+    if (this.latencySamples.length > 500) {
+      this.latencySamples.shift();
+    }
+  }
+
+  getLatencyStats(sourceFilter: 'live_call' | 'test' = 'live_call') {
+    const filtered = this.latencySamples.filter((s) => s.source === sourceFilter && !s.deduplicated);
+    if (filtered.length === 0) {
+      return {
+        source: sourceFilter,
+        measuredTurns: 0,
+        successfulCalls: 0,
+        avgMs: 0,
+        medianMs: 0,
+        p90Ms: 0,
+        p95Ms: 0,
+        maxMs: 0,
+      };
+    }
+    const sorted = filtered.map((s) => s.totalResponseOnsetMs).sort((a, b) => a - b);
+    const sum = sorted.reduce((acc, v) => acc + v, 0);
+    const pct = (p: number) => sorted[Math.min(sorted.length - 1, Math.floor((p / 100) * (sorted.length - 1)))];
+    const successfulCalls = new Set(
+      filtered.filter((s) => !s.fallbackReason).map((s) => s.callSid),
+    ).size;
+    return {
+      source: sourceFilter,
+      measuredTurns: filtered.length,
+      successfulCalls,
+      avgMs: Math.round((sum / sorted.length) * 100) / 100,
+      medianMs: Math.round(pct(50) * 100) / 100,
+      p90Ms: Math.round(pct(90) * 100) / 100,
+      p95Ms: Math.round(pct(95) * 100) / 100,
+      maxMs: Math.round(sorted[sorted.length - 1] * 100) / 100,
+    };
+  }
+
+  private async withCallLock<T>(callId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.callLocks.get(callId) || Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const guard = next.catch(() => undefined);
+    this.callLocks.set(callId, guard);
+    try {
+      return await next;
+    } finally {
+      if (this.callLocks.get(callId) === guard) {
+        this.callLocks.delete(callId);
+      }
+    }
+  }
+
+  async flushPendingCrmSync(callId: string): Promise<void> {
+    const pending = this.pendingCrmSyncs.get(callId);
+    if (pending) {
+      await pending.catch(() => undefined);
+    }
+  }
 
   constructor(
     @InjectRepository(VoiceCall, 'data')
@@ -104,12 +189,17 @@ export class VoiceCallingService {
     return `+${digits}`;
   }
 
-  private async findCrmContactByPhone(phone: string): Promise<CrmContact | null> {
+  private async findAllCrmContactsByPhone(phone: string): Promise<CrmContact[]> {
     const normalized = this.normalizePhone(phone);
     const digits = normalized.replace(/\D/g, '');
     const last10 = digits.slice(-10);
-    const { items } = await this.contactsService.list({ search: last10, take: 5 });
-    return items.find((c) => c.whatsappNumber.includes(last10) || (c.phoneE164 && c.phoneE164.includes(last10))) || null;
+    const { items } = await this.contactsService.list({ search: last10, take: 25 });
+    return items.filter((c) => (c.whatsappNumber && c.whatsappNumber.includes(last10)) || (c.phoneE164 && c.phoneE164.includes(last10)));
+  }
+
+  private async findCrmContactByPhone(phone: string): Promise<CrmContact | null> {
+    const matches = await this.findAllCrmContactsByPhone(phone);
+    return matches[0] || null;
   }
 
   async handleInboundCall(payload: {
@@ -179,9 +269,16 @@ export class VoiceCallingService {
       ? await this.contactsService.findById(params.crmContactId).catch(() => null)
       : await this.findCrmContactByPhone(phoneE164);
 
-    const contactTags = (contact as unknown as { tags?: string[] } | null)?.tags;
-    if (contactTags && (contactTags.includes('dnd') || contactTags.includes('opt_out'))) {
-      throw new BadRequestException('Customer has opted out / DND enabled');
+    if (settings.dndCheckEnabled !== false) {
+      const matchedContacts = await this.findAllCrmContactsByPhone(phoneE164).catch(() => []);
+      const candidatesToCheck = [contact, ...matchedContacts].filter(Boolean) as CrmContact[];
+      const hasAnyOptOut = candidatesToCheck.some((c) => {
+        const cTags = (c as unknown as { tags?: string[] } | null)?.tags;
+        return Boolean(c.optOut) || Boolean(cTags && (cTags.includes('dnd') || cTags.includes('opt_out')));
+      });
+      if (hasAnyOptOut) {
+        throw new BadRequestException('Customer has opted out / DND enabled');
+      }
     }
 
     const call = this.callRepo.create({
@@ -243,90 +340,406 @@ export class VoiceCallingService {
     return { ...saved, ok: false, initiated: false, error: saved.summary };
   }
 
-  async processCustomerUtterance(callId: string, utterance: string, confidence = 0.95) {
-    const call = await this.callRepo.findOne({ where: { id: callId } });
-    if (!call) throw new NotFoundException('Call not found');
+  async processCustomerUtterance(
+    callId: string,
+    utterance: string,
+    confidence = 0.95,
+    options?: { deferCrmSync?: boolean },
+  ) {
+    return this.withCallLock(callId, async () => {
+      await this.flushPendingCrmSync(callId);
+      const call = await this.callRepo.findOne({ where: { id: callId } });
+      if (!call) throw new NotFoundException('Call not found');
 
-    const [history, contact, settings] = await Promise.all([
-      this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } }),
-      call.crmContactId ? this.contactsService.findById(call.crmContactId).catch(() => null) : Promise.resolve(null),
-      this.getOrCreateSettings().catch(() => null),
-    ]);
+      const [history, contact, settings] = await Promise.all([
+        this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } }),
+        call.crmContactId ? this.contactsService.findById(call.crmContactId).catch(() => null) : Promise.resolve(null),
+        this.getOrCreateSettings().catch(() => null),
+      ]);
 
-    const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings });
+      const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings });
 
-    call.language = turn.detectedLanguage;
-    call.conversationStage = turn.nextStage;
-    call.extractedRequirements = turn.extractedRequirements;
-    call.recommendedPackageIds = turn.recommendedPackages.map((p) => p.id);
-    if (turn.selectedPackageId) call.selectedPackageId = turn.selectedPackageId;
-    if (turn.outcome) call.outcome = turn.outcome;
+      call.language = turn.detectedLanguage;
+      call.conversationStage = turn.nextStage;
+      call.extractedRequirements = turn.extractedRequirements;
+      call.recommendedPackageIds = turn.recommendedPackages.map((p) => p.id);
+      if (turn.selectedPackageId) call.selectedPackageId = turn.selectedPackageId;
+      if (turn.outcome) call.outcome = turn.outcome;
+      if (
+        typeof turn.extractedRequirements?.customerName === 'string' &&
+        (!call.customerName || call.customerName.startsWith('Voice Lead') || call.customerName.startsWith('+'))
+      ) {
+        call.customerName = turn.extractedRequirements.customerName;
+      }
 
-    if (turn.shouldTransferToHuman) {
-      call.status = 'transferred';
-      call.transferReason = turn.transferReason || 'Handover requested';
-    }
+      if (turn.shouldTransferToHuman) {
+        call.status = 'transferred';
+        call.transferReason = turn.transferReason || 'Handover requested';
+        call.endedAt = new Date();
+        if (call.startedAt) {
+          call.durationSeconds = Math.max(1, Math.round((call.endedAt.getTime() - call.startedAt.getTime()) / 1000));
+        }
+      } else if (turn.shouldHangup) {
+        call.status = 'completed';
+        call.endedAt = new Date();
+        if (call.startedAt) {
+          call.durationSeconds = Math.max(1, Math.round((call.endedAt.getTime() - call.startedAt.getTime()) / 1000));
+        }
+      }
 
-    await Promise.all([
-      this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, confidence),
-      this.callRepo.save(call),
-    ]);
-    await this.appendTranscript(callId, 'ai', turn.replyText, turn.detectedLanguage, turn.nextStage);
+      const reqs = turn.extractedRequirements || {};
+      const hasCrmSignal = Boolean(
+        reqs.customerName ||
+          reqs.destination ||
+          reqs.travelStartDate ||
+          reqs.returnDate ||
+          reqs.days ||
+          reqs.budget ||
+          reqs.adults ||
+          reqs.children ||
+          reqs.totalTravellers ||
+          reqs.rooms ||
+          reqs.hotelPreference ||
+          reqs.transportPreference ||
+          reqs.flightRequirements ||
+          reqs.departureCity ||
+          reqs.specialRequests ||
+          reqs.technologyRequirement ||
+          reqs.callbackPreference ||
+          reqs.callbackTime ||
+          reqs.callbackDate ||
+          reqs.requestedFounderDiscussion ||
+          turn.optOutRequested,
+      );
 
-    const reqs = turn.extractedRequirements || {};
-    if (
-      call.crmContactId &&
-      (reqs.destination || reqs.budget || reqs.adults || reqs.technologyRequirement || reqs.callbackPreference || reqs.requestedFounderDiscussion)
-    ) {
-      await this.syncCrmContactWithRetry(call.crmContactId, reqs);
-    }
+      if (hasCrmSignal && options?.deferCrmSync) {
+        call.intelligenceData = {
+          ...(call.intelligenceData || {}),
+          crmSync: { status: 'pending', updatedAt: new Date().toISOString() },
+        };
+      }
 
-    return { call, turn, turnNumber: Math.floor(history.length / 2) + 1 };
+      await Promise.all([
+        this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, confidence),
+        this.callRepo.save(call),
+      ]);
+      await this.appendTranscript(callId, 'ai', turn.replyText, turn.detectedLanguage, turn.nextStage);
+
+      const syncContext = {
+        optOutRequested: Boolean(turn.optOutRequested),
+        replyText: turn.replyText,
+        lastUtterance: utterance,
+      };
+
+      if (hasCrmSignal) {
+        if (options?.deferCrmSync) {
+          const prev = this.pendingCrmSyncs.get(callId) || Promise.resolve();
+          const job = prev
+            .catch(() => undefined)
+            .then(() => this.ensureAndSyncCrmContact(call, reqs, syncContext))
+            .catch((err) => {
+              this.logger.warn(`Deferred CRM sync failed for call ${callId}: ${(err as Error).message}`);
+            });
+          this.pendingCrmSyncs.set(callId, job);
+          job.finally(() => {
+            if (this.pendingCrmSyncs.get(callId) === job) {
+              this.pendingCrmSyncs.delete(callId);
+            }
+          });
+        } else {
+          await this.ensureAndSyncCrmContact(call, reqs, syncContext);
+        }
+      }
+
+      return { call, turn, turnNumber: Math.floor(history.length / 2) + 1 };
+    });
   }
 
-  private async syncCrmContactWithRetry(contactId: string, reqs: Record<string, unknown>, attempts = 2) {
-    for (let i = 0; i < attempts; i++) {
-      try {
-        const existing = await this.contactsService.findById(contactId).catch(() => null);
-        if (!existing) return;
-        await this.contactsService.update(existing.id, {
-          destination: (reqs.destination as string) || existing.destination || undefined,
-          budget: (reqs.budget as number) || existing.budget || undefined,
-          adults: (reqs.adults as number) || existing.adults || undefined,
-          leadStatus:
-            existing.leadStatus === 'new' && (reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion)
-              ? 'qualified'
-              : existing.leadStatus,
-        });
-        return;
-      } catch (err) {
-        if (i === attempts - 1) {
-          this.logger.warn(`CRM sync failed for ${contactId} after ${attempts} attempts: ${(err as Error).message}`);
+  private buildMergedSpecialNotes(
+    existingNotes: string | null | undefined,
+    reqs: Record<string, unknown>,
+  ): string | undefined {
+    const tagEntries: Array<[string, string | undefined]> = [
+      ['Departure', typeof reqs.departureCity === 'string' ? reqs.departureCity : undefined],
+      ['Flights', typeof reqs.flightRequirements === 'string' ? reqs.flightRequirements : undefined],
+      ['Trip Type', typeof reqs.tripType === 'string' ? reqs.tripType : undefined],
+      ['Total Travellers', typeof reqs.totalTravellers === 'number' ? String(reqs.totalTravellers) : undefined],
+      ['Budget Type', typeof reqs.budgetType === 'string' ? reqs.budgetType : undefined],
+      ['Special Requests', typeof reqs.specialRequests === 'string' ? reqs.specialRequests : undefined],
+      ['Tech Req', typeof reqs.technologyRequirement === 'string' ? reqs.technologyRequirement : undefined],
+      ['Project Context', typeof reqs.projectContext === 'string' ? reqs.projectContext : undefined],
+      ['Founder Topic', typeof reqs.founderTopic === 'string' ? reqs.founderTopic : undefined],
+      [
+        'Callback',
+        typeof (reqs.callbackTime || reqs.callbackDate || reqs.callbackPreference) === 'string'
+          ? [reqs.callbackDate, reqs.callbackTime, !reqs.callbackDate && !reqs.callbackTime ? reqs.callbackPreference : '']
+              .filter(Boolean)
+              .join(' ')
+          : undefined,
+      ],
+      ['Channel', typeof reqs.preferredChannel === 'string' ? reqs.preferredChannel : undefined],
+    ];
+
+    const rawParts = (existingNotes || '')
+      .split(' | ')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const activePrefixes = new Set(
+      tagEntries.filter(([, val]) => Boolean(val)).map(([label]) => `${label}:`),
+    );
+    const preserved = rawParts.filter(
+      (part) => ![...activePrefixes].some((prefix) => part.startsWith(prefix)),
+    );
+    for (const [label, val] of tagEntries) {
+      if (val) preserved.push(`${label}: ${val}`);
+    }
+
+    const merged = Array.from(new Set(preserved)).join(' | ');
+    return merged || undefined;
+  }
+
+  private resolveCallbackDate(callbackInput: unknown, now = new Date()): string {
+    const text = String(callbackInput || '').toLowerCase();
+    // Always derive base calendar date in Asia/Kolkata regardless of server OS timezone (e.g. UTC in Docker)
+    const istTodayStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(now);
+    const [y, m, d] = istTodayStr.split('-').map(Number);
+    const addDays = /\b(tomorrow|kal|kale)\b/i.test(text) ? 1 : 0;
+    const targetDateStr = new Date(Date.UTC(y, m - 1, d + addDays)).toISOString().slice(0, 10);
+
+    let hour = 10;
+    let minute = 0;
+    const timeMatch = text.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm|vage|baje)?/i);
+    if (timeMatch) {
+      let parsedHour = parseInt(timeMatch[1], 10);
+      const parsedMin = timeMatch[2] ? parseInt(timeMatch[2], 10) : 0;
+      const meridiem = (timeMatch[3] || '').toLowerCase();
+      if (meridiem === 'pm' && parsedHour < 12) parsedHour += 12;
+      if (meridiem === 'am' && parsedHour === 12) parsedHour = 0;
+      if (Number.isFinite(parsedHour) && parsedHour >= 0 && parsedHour <= 23 && parsedMin >= 0 && parsedMin <= 59) {
+        hour = parsedHour;
+        minute = parsedMin;
+      }
+    } else if (/\b(afternoon|dopahar)\b/i.test(text)) {
+      hour = 15;
+    } else if (/\b(evening|shaam|sanj)\b/i.test(text)) {
+      hour = 18;
+    } else if (/\b(morning|subah)\b/i.test(text)) {
+      hour = 10;
+    }
+
+    const hh = String(hour).padStart(2, '0');
+    const mi = String(minute).padStart(2, '0');
+    const parsed = new Date(`${targetDateStr}T${hh}:${mi}:00+05:30`);
+    return Number.isNaN(parsed.getTime()) ? new Date(now.getTime() + 86400000).toISOString() : parsed.toISOString();
+  }
+
+  private async ensureAndSyncCrmContact(
+    call: VoiceCall,
+    reqs: Record<string, unknown>,
+    context: { optOutRequested?: boolean; replyText?: string; lastUtterance?: string } = {},
+  ): Promise<void> {
+    let dirtyCall = false;
+    let createError: string | undefined;
+
+    if (!call.crmContactId && call.phoneE164) {
+      const existingByPhone = await this.findCrmContactByPhone(call.phoneE164).catch(() => null);
+      if (existingByPhone) {
+        call.crmContactId = existingByPhone.id;
+        dirtyCall = true;
+      } else {
+        try {
+          const specialRequirements = this.buildMergedSpecialNotes(undefined, reqs);
+          const created = await this.contactsService.create({
+            name:
+              (typeof reqs.customerName === 'string' && reqs.customerName) ||
+              call.customerName ||
+              `Voice Lead ${call.phoneNumber}`,
+            whatsappNumber: call.phoneE164.replace(/\D/g, ''),
+            destination: (reqs.destination as string) || undefined,
+            travelStartDate: (reqs.travelStartDate as string) || undefined,
+            returnDate: (reqs.returnDate as string) || undefined,
+            tripDuration: reqs.days ? `${reqs.days} Days` : undefined,
+            adults: typeof reqs.adults === 'number' ? reqs.adults : undefined,
+            children: typeof reqs.children === 'number' ? reqs.children : undefined,
+            rooms: typeof reqs.rooms === 'number' ? reqs.rooms : undefined,
+            budget: typeof reqs.budget === 'number' ? reqs.budget : undefined,
+            currency: (reqs.budgetCurrency as string) || undefined,
+            hotelPreference: (reqs.hotelPreference as string) || undefined,
+            transportPreference: (reqs.transportPreference as string) || undefined,
+            specialRequirements,
+            leadStatus:
+              reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion
+                ? 'qualified'
+                : 'new',
+            source: 'voice_calling',
+            assignedAgentId: call.assignedEmployeeId || undefined,
+          });
+          call.crmContactId = created.id;
+          dirtyCall = true;
+        } catch (err) {
+          createError = (err as Error).message;
+          this.logger.warn(`Failed creating CRM contact for call ${call.id}: ${createError}`);
         }
       }
     }
+
+    let syncResult: { ok: boolean; attempts: number; error?: string } = {
+      ok: Boolean(call.crmContactId && !createError),
+      attempts: 0,
+      error: createError,
+    };
+
+    if (call.crmContactId) {
+      syncResult = await this.syncCrmContactWithRetry(call.crmContactId, reqs, context);
+
+      const callbackVal = [reqs.callbackDate, reqs.callbackTime, !reqs.callbackDate && !reqs.callbackTime ? reqs.callbackPreference : '']
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      const isCallbackConfirmed = Boolean(reqs.callbackConfirmed || reqs.callbackPreference);
+      if (!call.followUpId && isCallbackConfirmed && callbackVal && typeof this.followUpsService?.create === 'function') {
+        try {
+          const fu = await this.followUpsService.create({
+            contactId: call.crmContactId,
+            type: 'call',
+            scheduledAt: this.resolveCallbackDate(callbackVal),
+            assignedAgentId: call.assignedEmployeeId || undefined,
+            notes: `Voice AI confirmed callback (${callbackVal})${reqs.destination ? ` — ${reqs.destination}` : ''}`,
+          });
+          call.followUpId = fu.id;
+          dirtyCall = true;
+        } catch (err) {
+          this.logger.warn(`Follow-up creation failed for call ${call.id}: ${(err as Error).message}`);
+        }
+      }
+    }
+
+    const syncState = {
+      status: syncResult.ok ? 'synced' : 'failed',
+      attempts: syncResult.attempts,
+      lastError: syncResult.error || null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Reload latest VoiceCall row before persisting linkage/telemetry so a background CRM sync never overwrites newer turn fields
+    const latestCall = (await this.callRepo.findOne({ where: { id: call.id } }).catch(() => null)) || call;
+    if (call.crmContactId && !latestCall.crmContactId) latestCall.crmContactId = call.crmContactId;
+    if (call.followUpId && !latestCall.followUpId) latestCall.followUpId = call.followUpId;
+    if (
+      typeof reqs.customerName === 'string' &&
+      reqs.customerName.trim() &&
+      (!latestCall.customerName || latestCall.customerName.startsWith('Voice Lead') || latestCall.customerName.startsWith('+'))
+    ) {
+      latestCall.customerName = reqs.customerName.trim();
+    }
+    latestCall.intelligenceData = {
+      ...(latestCall.intelligenceData || {}),
+      crmSync: syncState,
+    };
+    call.intelligenceData = latestCall.intelligenceData;
+    call.crmContactId = latestCall.crmContactId;
+    call.followUpId = latestCall.followUpId;
+
+    await this.callRepo.save(latestCall);
+  }
+
+  private async syncCrmContactWithRetry(
+    contactId: string,
+    reqs: Record<string, unknown>,
+    context: { optOutRequested?: boolean; replyText?: string; lastUtterance?: string } = {},
+    attempts = 2,
+  ): Promise<{ ok: boolean; attempts: number; error?: string }> {
+    let lastErrMsg = '';
+    for (let i = 0; i < attempts; i++) {
+      try {
+        const existing = await this.contactsService.findById(contactId).catch(() => null);
+        if (!existing) {
+          return { ok: false, attempts: i + 1, error: 'CRM contact not found' };
+        }
+        const specialRequirements = this.buildMergedSpecialNotes(existing.specialRequirements, reqs);
+        const extractedName = typeof reqs.customerName === 'string' && reqs.customerName.trim() ? reqs.customerName.trim() : undefined;
+        const canReplaceName =
+          Boolean(extractedName) &&
+          (!existing.name ||
+            existing.name.startsWith('Voice Lead') ||
+            existing.name.startsWith('+') ||
+            /^\d{6,}$/.test(existing.name.trim()));
+        const previewSource = context.lastUtterance || context.replyText;
+        await this.contactsService.update(existing.id, {
+          name: canReplaceName ? extractedName : existing.name,
+          destination: (reqs.destination as string) || existing.destination || undefined,
+          travelStartDate: (reqs.travelStartDate as string) || existing.travelStartDate || undefined,
+          returnDate: (reqs.returnDate as string) || existing.returnDate || undefined,
+          tripDuration: reqs.days ? `${reqs.days} Days` : existing.tripDuration || undefined,
+          adults: typeof reqs.adults === 'number' ? reqs.adults : existing.adults ?? undefined,
+          children: typeof reqs.children === 'number' ? reqs.children : existing.children ?? undefined,
+          rooms: typeof reqs.rooms === 'number' ? reqs.rooms : existing.rooms ?? undefined,
+          budget: typeof reqs.budget === 'number' ? reqs.budget : existing.budget ?? undefined,
+          currency: (reqs.budgetCurrency as string) || existing.currency || undefined,
+          hotelPreference: (reqs.hotelPreference as string) || existing.hotelPreference || undefined,
+          transportPreference: (reqs.transportPreference as string) || existing.transportPreference || undefined,
+          specialRequirements: specialRequirements ?? existing.specialRequirements ?? undefined,
+          lastContactAt: new Date().toISOString(),
+          lastMessagePreview: previewSource ? previewSource.slice(0, 200) : existing.lastMessagePreview ?? undefined,
+          optOut: context.optOutRequested ? true : existing.optOut,
+          leadStatus:
+            existing.leadStatus === 'new' &&
+            (reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion)
+              ? 'qualified'
+              : existing.leadStatus,
+        });
+        return { ok: true, attempts: i + 1 };
+      } catch (err) {
+        lastErrMsg = (err as Error).message;
+        if (i === attempts - 1) {
+          this.logger.warn(`CRM sync failed for ${contactId} after ${attempts} attempts: ${lastErrMsg}`);
+        }
+      }
+    }
+    return { ok: false, attempts, error: lastErrMsg || 'CRM sync failed' };
   }
 
   async handleTwilioTerminalCallback(callSid: string, twilioStatus: string, durationSeconds?: number) {
-    const call = await this.callRepo.findOne({ where: { providerCallId: callSid } });
-    if (!call) return null;
-    if (['completed', 'missed', 'failed', 'transferred', 'no_answer', 'busy'].includes(call.status)) {
-      return call;
-    }
-    const statusMap: Record<string, VoiceCall['status']> = {
-      completed: 'completed',
-      busy: 'busy',
-      'no-answer': 'no_answer',
-      failed: 'failed',
-      canceled: 'missed',
-    };
-    return this.completeCall(call.id, {
-      status: statusMap[twilioStatus] || 'completed',
-      durationSeconds,
+    const found = await this.callRepo.findOne({ where: { providerCallId: callSid } });
+    if (!found) return null;
+    return this.withCallLock(found.id, async () => {
+      await this.flushPendingCrmSync(found.id);
+      const call = await this.callRepo.findOne({ where: { id: found.id } });
+      if (!call) return null;
+      if (['completed', 'missed', 'failed', 'transferred', 'no_answer', 'busy'].includes(call.status)) {
+        return call;
+      }
+      const statusMap: Record<string, VoiceCall['status']> = {
+        completed: 'completed',
+        busy: 'busy',
+        'no-answer': 'no_answer',
+        failed: 'failed',
+        canceled: 'missed',
+      };
+      return this.completeCallUnlocked(call.id, {
+        status: statusMap[twilioStatus] || 'completed',
+        durationSeconds,
+      });
     });
   }
 
   async completeCall(callId: string, overrides?: { status?: VoiceCall['status']; durationSeconds?: number; recordingUrl?: string }) {
+    return this.withCallLock(callId, async () => {
+      await this.flushPendingCrmSync(callId);
+      return this.completeCallUnlocked(callId, overrides);
+    });
+  }
+
+  private async completeCallUnlocked(
+    callId: string,
+    overrides?: { status?: VoiceCall['status']; durationSeconds?: number; recordingUrl?: string },
+  ) {
     const call = await this.callRepo.findOne({ where: { id: callId } });
     if (!call) throw new NotFoundException('Call not found');
 
@@ -341,36 +754,15 @@ export class VoiceCallingService {
 
     const transcripts = await this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } });
     call.summary = await this.aiEngine.generateCallSummary(call, transcripts);
+    await this.callRepo.save(call);
 
-    // Sync to CRM safely (never overwrite existing non-empty fields with empty values)
+    // Sync to CRM safely (never overwrite existing non-empty fields with empty values, deduplicate phone/follow-up)
     const reqs = call.extractedRequirements || {};
-    if (call.crmContactId) {
-      const existing = await this.contactsService.findById(call.crmContactId).catch(() => null);
-      if (existing) {
-        await this.contactsService.update(existing.id, {
-          destination: (reqs.destination as string) || existing.destination || undefined,
-          budget: (reqs.budget as number) || existing.budget || undefined,
-          adults: (reqs.adults as number) || existing.adults || undefined,
-          leadStatus:
-            existing.leadStatus === 'new' && (reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion)
-              ? 'qualified'
-              : existing.leadStatus,
-        });
-      }
-    } else if (call.phoneE164) {
-      const created = await this.contactsService.create({
-        name: call.customerName || `Voice Lead ${call.phoneNumber}`,
-        whatsappNumber: call.phoneE164.replace(/\D/g, ''),
-        destination: (reqs.destination as string) || undefined,
-        budget: (reqs.budget as number) || undefined,
-        adults: (reqs.adults as number) || undefined,
-        leadStatus: reqs.destination || reqs.technologyRequirement || reqs.requestedFounderDiscussion ? 'qualified' : 'new',
-        assignedAgentId: call.assignedEmployeeId || undefined,
-      });
-      call.crmContactId = created.id;
-    }
+    await this.ensureAndSyncCrmContact(call, reqs, {
+      optOutRequested: call.outcome === 'DND / Opt-out requested',
+    });
 
-    return this.callRepo.save(call);
+    return (await this.callRepo.findOne({ where: { id: callId } })) || call;
   }
 
   async sharePackageOnWhatsApp(callId: string, packageId: string) {
@@ -597,6 +989,7 @@ export class VoiceCallingService {
       recentCalls: calls.slice(0, 10),
       recentQualifiedLeads: recentContacts.items || [],
       upcomingFollowUps: upcomingFollowUps.items || [],
+      latencyTelemetry: this.getLatencyStats('live_call'),
     };
   }
 
@@ -723,6 +1116,7 @@ export class VoiceCallingService {
   }
 
   async getCallDetails(callId: string) {
+    await this.flushPendingCrmSync(callId);
     const call = await this.callRepo.findOne({ where: { id: callId } });
     if (!call) throw new NotFoundException('Call not found');
     const transcripts = await this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } });
@@ -821,12 +1215,20 @@ export class VoiceCallingService {
     await this.campaignRepo.save(campaign);
 
     // Initiate outbound calls for target contacts (respecting opt-out & working hours)
+    const settings = await this.getOrCreateSettings();
     const optOut = new Set(campaign.optOutContactIds || []);
     const targets = (campaign.targetContactIds || []).filter((cid) => !optOut.has(cid));
     let initiated = 0;
     for (const contactId of targets.slice(0, 25)) {
       try {
         const contact = await this.contactsService.findById(contactId);
+        const contactTags = (contact as unknown as { tags?: string[] } | null)?.tags;
+        const isOptedOut =
+          Boolean(contact?.optOut) ||
+          Boolean(contactTags && (contactTags.includes('dnd') || contactTags.includes('opt_out')));
+        if (settings.dndCheckEnabled !== false && isOptedOut) {
+          continue;
+        }
         const dialPhone = contact?.phoneE164 || contact?.whatsappNumber;
         if (dialPhone) {
           await this.initiateOutboundCall({

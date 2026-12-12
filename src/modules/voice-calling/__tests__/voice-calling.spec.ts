@@ -215,12 +215,18 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       mockWhatsappService as never,
     );
 
-    await expect(
-      service.initiateOutboundCall({
-        phoneNumber: '+919876543210',
-        crmContactId: 'c-dnd',
-      }),
-    ).rejects.toThrow('Customer has opted out / DND enabled');
+    jest.useFakeTimers({ advanceTimers: false });
+    jest.setSystemTime(new Date('2026-12-12T06:00:00Z')); // 11:30 AM Asia/Kolkata
+    try {
+      await expect(
+        service.initiateOutboundCall({
+          phoneNumber: '+919876543210',
+          crmContactId: 'c-dnd',
+        }),
+      ).rejects.toThrow('Customer has opted out / DND enabled');
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('rejects an opted-out contact', async () => {
@@ -801,5 +807,782 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       if (prevTwilio === undefined) delete process.env.TWILIO_AUTH_TOKEN;
       else process.env.TWILIO_AUTH_TOKEN = prevTwilio;
     }
+  });
+
+  describe('Phase 14 - Repetition Guard, Call Ending, Full CRM Sync & Resilience', () => {
+    it('extracts multilingual requirements, spoken numbers, and preserves prior slots on updates', () => {
+      const turn1 = aiEngine.extractRequirementsFromText(
+        'We want a Goa trip in January from Ahmedabad for four people under 50k in a 4 star hotel with private cab, callback tomorrow at 11 am',
+      );
+      expect(turn1.destination).toBe('Goa');
+      expect(turn1.departureCity).toBe('Ahmedabad');
+      expect(turn1.travelStartDate).toMatch(/january/i);
+      expect(turn1.adults).toBe(4);
+      expect(turn1.totalTravellers).toBe(4);
+      expect(turn1.budget).toBe(50000);
+      expect(turn1.hotelPreference).toBe('4 star');
+      expect(turn1.transportPreference).toBe('private cab');
+      expect(turn1.callbackTime).toMatch(/11 am|tomorrow/i);
+      expect(turn1.callbackTimezone).toBe('Asia/Kolkata');
+
+      const turn2 = aiEngine.extractRequirementsFromText('Actually make it five adults and 2 children with flights', turn1);
+      expect(turn2.destination).toBe('Goa');
+      expect(turn2.travelStartDate).toMatch(/january/i);
+      expect(turn2.budget).toBe(50000);
+      expect(turn2.adults).toBe(5);
+      expect(turn2.children).toBe(2);
+      expect(turn2.totalTravellers).toBe(7);
+      expect(turn2.flightRequirements).toBe('Flights requested');
+    });
+
+    it('detects call-ending and DND intents without looping and prevents repetitive AI replies', async () => {
+      const prevGem = process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEY = 'fake-key';
+      try {
+        const dupReply = 'Bas thik chhe, hu huve travel specialist ne kahu chhu ke te tamne jaldi call kare.';
+        const mockGemini = {
+          generateResponse: jest.fn().mockResolvedValue({ text: dupReply }),
+        };
+        const engineWithGem = new VoiceAiEngineService(mockPackagesService as never, mockGemini as never);
+        const call = {
+          id: 'call-p14-1',
+          language: 'gu-en',
+          conversationStage: 'requirements',
+          extractedRequirements: { destination: 'Goa' },
+        } as unknown as VoiceCall;
+
+        // 1. Repetition guard replaces near-identical reassurance when Gemini repeats itself
+        const history = [
+          { speaker: 'customer', text: 'Send specialist call' },
+          { speaker: 'ai', text: dupReply },
+        ] as never[];
+        const nonDupTurn = await engineWithGem.processTurn({
+          call,
+          utterance: 'When will they call me?',
+          history,
+          contact: null,
+        });
+        expect(nonDupTurn.replyText).not.toBe(dupReply);
+        expect(nonDupTurn.shouldHangup).toBe(false);
+
+        // 2. "Yes ok and call" after AI promised callback ends call immediately
+        const confirmEndTurn = await engineWithGem.processTurn({
+          call,
+          utterance: 'Yes ok and call',
+          history,
+          contact: null,
+        });
+        expect(confirmEndTurn.shouldHangup).toBe(true);
+        expect(confirmEndTurn.nextStage).toBe('completed');
+
+        // 3. Explicit "Call cut karo" triggers clean hangup
+        const cutTurn = await engineWithGem.processTurn({
+          call,
+          utterance: 'Call cut karo',
+          history: [],
+          contact: null,
+        });
+        expect(cutTurn.shouldHangup).toBe(true);
+        expect(cutTurn.optOutRequested).toBe(false);
+        expect(cutTurn.nextStage).toBe('completed');
+
+        // 4. DND triggers optOutRequested + hangup
+        const dndTurn = await engineWithGem.processTurn({
+          call,
+          utterance: "Don't call again, put me on DND",
+          history: [],
+          contact: null,
+        });
+        expect(dndTurn.shouldHangup).toBe(true);
+        expect(dndTurn.optOutRequested).toBe(true);
+
+        // 5. Gemini error/timeout falls back gracefully without crashing
+        mockGemini.generateResponse.mockRejectedValueOnce(new Error('Gemini timeout'));
+        const fallbackTurn = await engineWithGem.processTurn({
+          call,
+          utterance: 'What budget should I keep for Goa?',
+          history: [],
+          contact: null,
+        });
+        expect(fallbackTurn.usedFallbackReply).toBe(true);
+        expect(fallbackTurn.replyText.length).toBeGreaterThan(5);
+      } finally {
+        if (prevGem === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGem;
+      }
+    });
+
+    it('returns <Hangup/> without <Gather> on call ending and recovers via Sarvam retry without Polly', async () => {
+      const prevKey = process.env.SARVAM_API_KEY;
+      const prevBase = process.env.PUBLIC_BASE_URL;
+      process.env.SARVAM_API_KEY = 'sarvam-test-key';
+      process.env.PUBLIC_BASE_URL = 'https://example.test';
+
+      const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ');
+      const originalFetch = global.fetch;
+      let sarvamAttempt = 0;
+      const fetchMock = jest.fn().mockImplementation(async () => {
+        sarvamAttempt++;
+        if (sarvamAttempt === 1) {
+          return { ok: false, status: 503 };
+        }
+        return {
+          ok: true,
+          json: async () => ({ audios: [wavBytes.toString('base64')] }),
+        };
+      });
+      global.fetch = fetchMock as never;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+      try {
+        const mockService = {
+          getProvider: jest.fn(() => ({ verifyWebhookSignature: () => true })),
+          getOrCreateSettings: jest.fn().mockResolvedValue({
+            agentName: 'Aarav',
+            speakingSpeed: 1.0,
+            greetingMessage: 'Namaste!',
+            extraConfig: { sarvamSpeaker: 'priya' },
+          }),
+          handleInboundCall: jest.fn().mockResolvedValue({ id: 'call-hang-1' }),
+          processCustomerUtterance: jest.fn().mockResolvedValue({
+            call: { id: 'call-hang-1', status: 'completed' },
+            turnNumber: 3,
+            turn: {
+              replyText: 'Certainly, I have noted your details and will wrap up the call here. Goodbye!',
+              detectedLanguage: 'en',
+              shouldHangup: true,
+              optOutRequested: false,
+              geminiMs: 14,
+            },
+          }),
+        };
+
+        const controller = new VoiceCallingController(mockService as never, {} as never);
+        const out: { statusCode?: number; body?: string } = {};
+        const res = {
+          status(code: number) {
+            out.statusCode = code;
+            return res;
+          },
+          type() {
+            return res;
+          },
+          send(b: string) {
+            out.body = b;
+            return out;
+          },
+        };
+
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-HANG-1', CallStatus: 'in-progress', SpeechResult: 'Call cut karo', From: '+919876543210' },
+          { query: {} } as never,
+          res as never,
+        );
+
+        expect(out.body).toContain('<Play>https://example.test/api/voice/tts/');
+        expect(out.body).toContain('<Hangup/>');
+        expect(out.body).not.toContain('<Gather');
+        expect(out.body).not.toContain('<Redirect');
+        expect(out.body).not.toContain('Polly.');
+        expect(sarvamAttempt).toBe(2);
+
+        const logJson = logSpy.mock.calls
+          .map((c) => String(c[0]))
+          .find((s) => s.startsWith('[VoiceLatency] '));
+        expect(logJson).toBeTruthy();
+        const parsedLog = JSON.parse((logJson as string).replace(/^\[VoiceLatency\]\s*/, ''));
+        expect(parsedLog.shouldHangup).toBe(true);
+        expect(parsedLog.retryCount).toBe(1);
+        expect(parsedLog.mode).toBe('twilio_gather_http');
+        expect(parsedLog.geminiFirstTokenMs).toBeNull();
+        expect(parsedLog.totalResponseOnsetMs).toBeGreaterThanOrEqual(0);
+      } finally {
+        global.fetch = originalFetch;
+        logSpy.mockRestore();
+        if (prevKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevKey;
+        if (prevBase === undefined) delete process.env.PUBLIC_BASE_URL;
+        else process.env.PUBLIC_BASE_URL = prevBase;
+      }
+    });
+
+    it('creates/links CRM contact without duplicates, syncs all requirement columns with retry, and deduplicates follow-ups', async () => {
+      const callRepo = createMockRepo<VoiceCall>([
+        {
+          id: 'call-crm-1',
+          provider: 'twilio',
+          direction: 'outbound',
+          status: 'in_progress',
+          phoneNumber: '+919876500001',
+          phoneE164: '+919876500001',
+          language: 'en',
+          conversationStage: 'greeting',
+          startedAt: new Date(Date.now() - 10_000),
+          extractedRequirements: {},
+          recommendedPackageIds: [],
+          durationSeconds: 0,
+          recordingConsent: false,
+          whatsappShared: false,
+        } as unknown as VoiceCall,
+      ]);
+      const transcriptRepo = createMockRepo();
+      const settingsRepo = createMockRepo([
+        {
+          id: 'set-crm-1',
+          provider: 'twilio',
+          workingHoursStart: '09:00',
+          workingHoursEnd: '21:00',
+          timezone: 'Asia/Kolkata',
+          greetingMessage: 'Namaste!',
+          extraConfig: {},
+        },
+      ]);
+      const campaignRepo = createMockRepo();
+      const webhookLogRepo = createMockRepo();
+
+      const contactStore: Record<string, Record<string, unknown>> = {};
+      let updateAttempt = 0;
+      const mockContactsService = {
+        list: jest.fn(async () => ({ items: Object.values(contactStore), total: Object.keys(contactStore).length })),
+        create: jest.fn(async (dto: Record<string, unknown>) => {
+          const id = 'contact-new-1';
+          contactStore[id] = { id, leadStatus: 'new', ...dto };
+          return contactStore[id];
+        }),
+        findById: jest.fn(async (id: string) => contactStore[id] || null),
+        update: jest.fn(async (id: string, dto: Record<string, unknown>) => {
+          updateAttempt++;
+          if (updateAttempt === 1) throw new Error('Transient DB connection drop');
+          contactStore[id] = { ...contactStore[id], ...dto };
+          return contactStore[id];
+        }),
+      };
+      const mockFollowUpsService = {
+        create: jest.fn(async () => ({ id: 'fu-1' })),
+      };
+
+      const service = new VoiceCallingService(
+        callRepo as never,
+        transcriptRepo as never,
+        settingsRepo as never,
+        campaignRepo as never,
+        webhookLogRepo as never,
+        new BolnaVoiceProvider(),
+        new TwilioVoiceProvider(),
+        new PlivoVoiceProvider(),
+        aiEngine,
+        mockContactsService as never,
+        mockFollowUpsService as never,
+        mockPackagesService as never,
+      );
+
+      // Turn 1: Extracts full requirements including customerName/returnDate/rooms/specialRequests, creates contact once, retries transient update failure, creates 1 confirmed follow-up
+      await service.processCustomerUtterance(
+        'call-crm-1',
+        'My name is Rahul Patel. We want Goa from 10 Jan to 15 Jan for 5 days from Ahmedabad for four adults with 2 rooms under fifty thousand per person in 4 star hotel with private cab and Jain food, please call me back tomorrow at 11 am',
+      );
+      expect(mockContactsService.create).toHaveBeenCalledTimes(1);
+      expect(updateAttempt).toBe(2);
+      expect(contactStore['contact-new-1'].name).toBe('Rahul Patel');
+      expect(contactStore['contact-new-1'].destination).toBe('Goa');
+      expect(contactStore['contact-new-1'].travelStartDate).toMatch(/10 Jan/i);
+      expect(contactStore['contact-new-1'].returnDate).toMatch(/15 Jan/i);
+      expect(contactStore['contact-new-1'].tripDuration).toBe('5 Days');
+      expect(contactStore['contact-new-1'].adults).toBe(4);
+      expect(contactStore['contact-new-1'].rooms).toBe(2);
+      expect(contactStore['contact-new-1'].budget).toBe(50000);
+      expect(contactStore['contact-new-1'].hotelPreference).toBe('4 star');
+      expect(contactStore['contact-new-1'].transportPreference).toBe('private cab');
+      expect(contactStore['contact-new-1'].specialRequirements).toContain('Departure: Ahmedabad');
+      expect(contactStore['contact-new-1'].specialRequirements).toContain('Jain food');
+      expect(contactStore['contact-new-1'].lastContactAt).toBeTruthy();
+      expect(contactStore['contact-new-1'].lastMessagePreview).toBeTruthy();
+      expect(callRepo.store[0].intelligenceData?.crmSync).toEqual(
+        expect.objectContaining({ status: 'synced', attempts: 2 }),
+      );
+      expect(mockFollowUpsService.create).toHaveBeenCalledTimes(1);
+
+      // Turn 2: Updating group size + DND preserves Goa/budget/date, sets optOut: true, does NOT duplicate contact or follow-up
+      await service.processCustomerUtterance('call-crm-1', "Actually five adults, also don't call again DND");
+      expect(mockContactsService.create).toHaveBeenCalledTimes(1);
+      expect(mockFollowUpsService.create).toHaveBeenCalledTimes(1);
+      expect(contactStore['contact-new-1'].adults).toBe(5);
+      expect(contactStore['contact-new-1'].destination).toBe('Goa');
+      expect(contactStore['contact-new-1'].optOut).toBe(true);
+      expect(callRepo.store[0].status).toBe('completed');
+
+      // Exhaustion check: persistent CRM update error records observable failed crmSync status and does not throw
+      mockContactsService.update.mockRejectedValue(new Error('Persistent DB down'));
+      const warnSpy = jest.spyOn((service as unknown as { logger: { warn: jest.Mock } }).logger, 'warn');
+      await expect(service.processCustomerUtterance('call-crm-1', 'Call disconnect karo')).resolves.toBeDefined();
+      expect(warnSpy).toHaveBeenCalled();
+      expect(callRepo.store[0].intelligenceData?.crmSync).toEqual(
+        expect.objectContaining({ status: 'failed', lastError: 'Persistent DB down' }),
+      );
+    });
+
+    it('parses compound spoken money without corrupting English words, blocks opted-out CrmContact in outbound & campaigns, handles topic pivots, regenerates repeated Gemini drafts once, and validates Sarvam speaker', async () => {
+      // 1. Compound spoken money + "Do you have" preservation + topic pivot non-hangup
+      const compoundReqs = aiEngine.extractRequirementsFromText(
+        'Do you have packages in Dubai? Not interested in Goa, want Bali for 4 days with budget around fifty thousand total and two rooms, honeymoon decor',
+      );
+      expect(compoundReqs.destination).toBe('Bali');
+      expect(compoundReqs.budget).toBe(50000);
+      expect(compoundReqs.budgetType).toBe('total');
+      expect(compoundReqs.rooms).toBe(2);
+      expect(compoundReqs.specialRequests).toContain('honeymoon decor');
+
+      const pivotEnd = aiEngine.detectCallEndingIntent('I am not interested in Goa, want Dubai instead', []);
+      expect(pivotEnd.shouldHangup).toBe(false);
+
+      const dontStopEnd = aiEngine.detectCallEndingIntent("Please don't stop explaining the itinerary", []);
+      expect(dontStopEnd.shouldHangup).toBe(false);
+
+      const lakhReqs = aiEngine.extractRequirementsFromText('Budget is 2.5 lakh INR');
+      expect(lakhReqs.budget).toBe(250000);
+      const gujBudgetReqs = aiEngine.extractRequirementsFromText('Budget pachas hajar chhe');
+      expect(gujBudgetReqs.budget).toBe(50000);
+      const lakhOnlyReqs = aiEngine.extractRequirementsFromText('Around two lakh INR');
+      expect(lakhOnlyReqs.budget).toBe(200000);
+
+      // 2. Context-aware 1-retry Gemini repetition regeneration
+      const prevGem = process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEY = 'fake-gem-key';
+      try {
+        const dup = 'Certainly, let me check our Goa options for you.';
+        const fresh = 'Got it! Would you prefer North Goa or South Goa resorts for your 4-day trip?';
+        const mockGemini = {
+          generateResponse: jest
+            .fn()
+            .mockResolvedValueOnce({ text: dup })
+            .mockResolvedValueOnce({ text: fresh }),
+        };
+        const regenEngine = new VoiceAiEngineService(mockPackagesService as never, mockGemini as never);
+        const turn = await regenEngine.processTurn({
+          call: { id: 'call-regen', language: 'en', conversationStage: 'requirements', extractedRequirements: { destination: 'Goa' } } as VoiceCall,
+          utterance: '4 days please',
+          history: [{ speaker: 'ai', text: dup }] as never[],
+          contact: null,
+        });
+        expect(mockGemini.generateResponse).toHaveBeenCalledTimes(2);
+        expect(turn.replyText).toBe(fresh);
+      } finally {
+        if (prevGem === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGem;
+      }
+
+      // 3. Validated Sarvam speaker fallback & monotonic telemetry separation (live_call vs test)
+      const { resolveSarvamSpeaker } = require('../voice-calling.controller');
+      expect(resolveSarvamSpeaker('elevenlabs-invalid-voice', undefined)).toBe('priya');
+      expect(resolveSarvamSpeaker('Neha', 'priya')).toBe('neha');
+
+      const callRepo = createMockRepo<VoiceCall>();
+      const transcriptRepo = createMockRepo();
+      const settingsRepo = createMockRepo([
+        {
+          id: 'set-dnd-1',
+          provider: 'twilio',
+          workingHoursStart: '00:00',
+          workingHoursEnd: '23:59',
+          timezone: 'UTC',
+          dndCheckEnabled: true,
+          greetingMessage: 'Namaste!',
+        },
+      ]);
+      const campaignRepo = createMockRepo([
+        {
+          id: 'camp-dnd-1',
+          name: 'January Campaign',
+          status: 'draft',
+          targetContactIds: ['c-optout-real'],
+          optOutContactIds: [],
+          activityLog: [],
+        },
+      ]);
+      const webhookLogRepo = createMockRepo();
+      const optOutContactsSvc = {
+        list: jest.fn().mockResolvedValue({ items: [], total: 0 }),
+        findById: jest.fn().mockResolvedValue({
+          id: 'c-optout-real',
+          name: 'Opted Out Lead',
+          whatsappNumber: '919876543211',
+          phoneE164: '+919876543211',
+          optOut: true,
+        }),
+        create: jest.fn(),
+        update: jest.fn(),
+      };
+      const dndService = new VoiceCallingService(
+        callRepo as never,
+        transcriptRepo as never,
+        settingsRepo as never,
+        campaignRepo as never,
+        webhookLogRepo as never,
+        new BolnaVoiceProvider(),
+        new TwilioVoiceProvider(),
+        new PlivoVoiceProvider(),
+        aiEngine,
+        optOutContactsSvc as never,
+        { create: jest.fn() } as never,
+        mockPackagesService as never,
+      );
+
+      // Actual CrmContact.optOut === true must block individual call AND skip in campaign
+      await expect(
+        dndService.initiateOutboundCall({ phoneNumber: '+919876543211', crmContactId: 'c-optout-real' }),
+      ).rejects.toThrow('Customer has opted out / DND enabled');
+      const launchRes = await dndService.launchCampaign('camp-dnd-1');
+      expect(launchRes.initiated).toBe(0);
+
+      // Telemetry separates live_call vs test metrics accurately
+      dndService.recordLatencyMetric({
+        callSid: 'CA-TEST-1',
+        turnNumber: 1,
+        sttDurationMs: 0,
+        geminiFirstTokenMs: null,
+        geminiDurationMs: 10,
+        ttsFirstAudioMs: 12,
+        ttsDurationMs: 12,
+        audioDeliveryMs: 25,
+        totalResponseOnsetMs: 25,
+        provider: 'sarvam',
+        language: 'en-IN',
+        retryCount: 0,
+        deduplicated: false,
+        source: 'test',
+        recordedAt: new Date().toISOString(),
+      });
+      expect(dndService.getLatencyStats('live_call').measuredTurns).toBe(0);
+      dndService.recordLatencyMetric({
+        callSid: 'CA-LIVE-1',
+        turnNumber: 1,
+        sttDurationMs: 0,
+        geminiFirstTokenMs: null,
+        geminiDurationMs: 420,
+        ttsFirstAudioMs: 380,
+        ttsDurationMs: 380,
+        audioDeliveryMs: 840,
+        totalResponseOnsetMs: 840,
+        provider: 'sarvam',
+        model: 'bulbul:v3',
+        speaker: 'priya',
+        language: 'gu-IN',
+        retryCount: 0,
+        deduplicated: false,
+        source: 'live_call',
+        recordedAt: new Date().toISOString(),
+      });
+      const liveStats = dndService.getLatencyStats('live_call');
+      expect(liveStats.measuredTurns).toBe(1);
+      expect(liveStats.successfulCalls).toBe(1);
+      expect(liveStats.p95Ms).toBe(840);
+    });
+
+    it('serializes deferred CRM writes across call completion so in-flight CRM data is never lost', async () => {
+      const callRepo = createMockRepo<VoiceCall>([
+        {
+          id: 'call-race-1',
+          provider: 'twilio',
+          providerCallId: 'CA-RACE-1',
+          direction: 'inbound',
+          status: 'in_progress',
+          phoneNumber: '+919876500099',
+          phoneE164: '+919876500099',
+          language: 'en',
+          conversationStage: 'greeting',
+          startedAt: new Date(Date.now() - 5000),
+          extractedRequirements: {},
+          recommendedPackageIds: [],
+          durationSeconds: 0,
+          recordingConsent: false,
+          whatsappShared: false,
+        } as unknown as VoiceCall,
+      ]);
+      const transcriptRepo = createMockRepo();
+      const settingsRepo = createMockRepo([
+        {
+          id: 'set-race-1',
+          provider: 'twilio',
+          workingHoursStart: '00:00',
+          workingHoursEnd: '23:59',
+          timezone: 'UTC',
+          greetingMessage: 'Namaste!',
+          extraConfig: {},
+        },
+      ]);
+      const savedContact: Record<string, unknown> = {};
+      const slowContactsSvc = {
+        list: jest.fn(async () => ({ items: [], total: 0 })),
+        create: jest.fn(async (dto: Record<string, unknown>) => {
+          await new Promise((r) => setTimeout(r, 40));
+          Object.assign(savedContact, { id: 'c-race-1', leadStatus: 'new', ...dto });
+          return savedContact;
+        }),
+        findById: jest.fn(async () => (savedContact.id ? savedContact : null)),
+        update: jest.fn(async (_id: string, dto: Record<string, unknown>) => {
+          Object.assign(savedContact, dto);
+          return savedContact;
+        }),
+      };
+
+      const raceSvc = new VoiceCallingService(
+        callRepo as never,
+        transcriptRepo as never,
+        settingsRepo as never,
+        createMockRepo() as never,
+        createMockRepo() as never,
+        new BolnaVoiceProvider(),
+        new TwilioVoiceProvider(),
+        new PlivoVoiceProvider(),
+        aiEngine,
+        slowContactsSvc as never,
+        { create: jest.fn() } as never,
+        mockPackagesService as never,
+      );
+
+      // Simulate live webhook turn with deferCrmSync + immediate Twilio StatusCallback complete
+      await raceSvc.processCustomerUtterance('call-race-1', 'Dubai 4 days for 2 adults around fifty thousand', 0.95, {
+        deferCrmSync: true,
+      });
+      await raceSvc.handleTwilioTerminalCallback('CA-RACE-1', 'completed', 25);
+
+      expect(savedContact.destination).toBe('Dubai');
+      expect(savedContact.budget).toBe(50000);
+      expect(callRepo.store[0].status).toBe('completed');
+      expect(callRepo.store[0].intelligenceData?.crmSync).toEqual(
+        expect.objectContaining({ status: 'synced' }),
+      );
+    });
+
+    it('prevents multi-turn deferred CRM sync overwrite/duplicates, resolves IST callbacks across UTC midnight, blocks duplicate-row DND, validates DTO dates, and secures /telemetry', async () => {
+      // 1. Multi-turn deferred CRM sync overlap never overwrites newer turn or creates duplicate follow-up
+      const callRepo = createMockRepo<VoiceCall>([
+        {
+          id: 'call-overlap-1',
+          provider: 'twilio',
+          direction: 'inbound',
+          status: 'in_progress',
+          phoneNumber: '+919876500111',
+          phoneE164: '+919876500111',
+          language: 'en',
+          conversationStage: 'greeting',
+          startedAt: new Date(Date.now() - 8000),
+          extractedRequirements: {},
+          recommendedPackageIds: [],
+          durationSeconds: 0,
+          recordingConsent: false,
+          whatsappShared: false,
+        } as unknown as VoiceCall,
+      ]);
+      const settingsRepo = createMockRepo([
+        {
+          id: 'set-ov-1',
+          provider: 'twilio',
+          workingHoursStart: '00:00',
+          workingHoursEnd: '23:59',
+          timezone: 'UTC',
+          dndCheckEnabled: true,
+          greetingMessage: 'Namaste!',
+          extraConfig: {},
+        },
+      ]);
+      const contactsDb: Record<string, Record<string, unknown>> = {
+        'c-dup-clean': { id: 'c-dup-clean', whatsappNumber: '919876543299', phoneE164: '+919876543299', optOut: false, leadStatus: 'new' },
+        'c-dup-dnd': { id: 'c-dup-dnd', whatsappNumber: '919876543299', phoneE164: '+919876543299', optOut: true, leadStatus: 'lost' },
+      };
+      const followUpCalls: Array<{ scheduledAt: string }> = [];
+      const mockContactsSvc = {
+        list: jest.fn(async ({ search }: { search?: string }) => {
+          const all = Object.values(contactsDb).filter((c) => !search || String(c.whatsappNumber).includes(search));
+          return { items: all, total: all.length };
+        }),
+        create: jest.fn(async (dto: Record<string, unknown>) => {
+          await new Promise((r) => setTimeout(r, 35));
+          const id = 'c-overlap-created';
+          contactsDb[id] = { id, leadStatus: 'new', ...dto };
+          return contactsDb[id];
+        }),
+        findById: jest.fn(async (id: string) => contactsDb[id] || null),
+        update: jest.fn(async (id: string, dto: Record<string, unknown>) => {
+          contactsDb[id] = { ...contactsDb[id], ...dto };
+          return contactsDb[id];
+        }),
+      };
+      const mockFollowUpsSvc = {
+        create: jest.fn(async (dto: { scheduledAt: string }) => {
+          followUpCalls.push(dto);
+          return { id: `fu-${followUpCalls.length}`, ...dto };
+        }),
+      };
+
+      const svc = new VoiceCallingService(
+        callRepo as never,
+        createMockRepo() as never,
+        settingsRepo as never,
+        createMockRepo() as never,
+        createMockRepo() as never,
+        new BolnaVoiceProvider(),
+        new TwilioVoiceProvider(),
+        new PlivoVoiceProvider(),
+        aiEngine,
+        mockContactsSvc as never,
+        mockFollowUpsSvc as never,
+        mockPackagesService as never,
+      );
+
+      // Pin clock to 2026-12-12T20:00:00Z = 2026-12-13 01:30 AM IST (cross-UTC-midnight boundary!)
+      jest.useFakeTimers({ advanceTimers: true });
+      jest.setSystemTime(new Date('2026-12-12T20:00:00Z'));
+      try {
+        await svc.processCustomerUtterance(
+          'call-overlap-1',
+          'Goa for 4 days under fifty thousand, please call me tomorrow afternoon',
+          0.95,
+          { deferCrmSync: true },
+        );
+        // Immediate Turn 2 before deferred Turn 1 sync finishes
+        await svc.processCustomerUtterance(
+          'call-overlap-1',
+          'Actually make it 6 days budget 60000 and kal evening',
+          0.95,
+          { deferCrmSync: true },
+        );
+        await svc.flushPendingCrmSync('call-overlap-1');
+      } finally {
+        jest.useRealTimers();
+      }
+
+      // Newer requirements preserved (never overwritten by Turn 1 background save), 1 contact created, 1 follow-up created
+      expect(callRepo.store[0].extractedRequirements.days).toBe(6);
+      expect(callRepo.store[0].extractedRequirements.budget).toBe(60000);
+      expect(mockContactsSvc.create).toHaveBeenCalledTimes(1);
+      expect(mockFollowUpsSvc.create).toHaveBeenCalledTimes(1);
+      // Wait: Turn 1's "tomorrow afternoon" at 2026-12-13 01:30 IST = 2026-12-14 15:00+05:30 = 2026-12-14T09:30:00.000Z
+      expect(followUpCalls[0].scheduledAt).toBe('2026-12-14T09:30:00.000Z');
+
+      // Direct IST boundary check for evening vs morning helper
+      const resolvedMorning = (svc as unknown as { resolveCallbackDate: (v: unknown, now?: Date) => string }).resolveCallbackDate(
+        'morning',
+        new Date('2026-12-12T20:00:00Z'), // 2026-12-13 01:30 IST
+      );
+      expect(resolvedMorning).toBe('2026-12-13T04:30:00.000Z'); // 10:00 IST on Dec 13
+
+      const resolvedKale = (svc as unknown as { resolveCallbackDate: (v: unknown, now?: Date) => string }).resolveCallbackDate(
+        'kale evening',
+        new Date('2026-12-12T20:00:00Z'), // 2026-12-13 01:30 IST
+      );
+      expect(resolvedKale).toBe('2026-12-14T12:30:00.000Z'); // 18:00 IST on Dec 14
+
+      // 2. Duplicate CRM row with optOut=true blocks outbound even when linked to optOut=false sibling row
+      await expect(
+        svc.initiateOutboundCall({ phoneNumber: '+919876543299', crmContactId: 'c-dup-clean' }),
+      ).rejects.toThrow('Customer has opted out / DND enabled');
+
+      // 3. ValidationPipe + CrmContactsService.update reject invalid dates with 400 and accept whitelisted UpdateCrmContactDto fields
+      const { ValidationPipe, BadRequestException } = require('@nestjs/common');
+      const { GLOBAL_VALIDATION_OPTIONS } = require('../../../config/app-validation');
+      const { UpdateCrmContactDto } = require('../../crm/dto/crm.dto');
+      const { CrmContactsService } = require('../../crm/services/crm-contacts.service');
+      const pipe = new ValidationPipe(GLOBAL_VALIDATION_OPTIONS);
+
+      await expect(
+        pipe.transform({ lastContactAt: 'not-a-valid-date' }, { type: 'body', metatype: UpdateCrmContactDto }),
+      ).rejects.toThrow(BadRequestException);
+
+      await expect(
+        pipe.transform({ id: 'disallowed-pk', name: 'Aarav' }, { type: 'body', metatype: UpdateCrmContactDto }),
+      ).rejects.toThrow(BadRequestException);
+
+      const validDto = await pipe.transform(
+        { name: 'Aarav Patel', destination: 'Dubai', optOut: false, lastContactAt: '2026-12-12T10:00:00.000Z' },
+        { type: 'body', metatype: UpdateCrmContactDto },
+      );
+      expect(validDto.name).toBe('Aarav Patel');
+
+      const crmSvc = new CrmContactsService(
+        {
+          findOne: jest.fn().mockResolvedValue({ id: 'c-1', leadStatus: 'new', assignedAgentId: null, name: 'Test' }),
+          save: jest.fn(async (e: unknown) => e),
+        },
+        { create: jest.fn((x: unknown) => x), save: jest.fn(async (x: unknown) => x) },
+        { create: jest.fn(), save: jest.fn() },
+        { get: jest.fn() },
+      );
+      await expect(crmSvc.update('c-1', { lastContactAt: 'invalid-date' })).rejects.toThrow(BadRequestException);
+
+      // 4. /api/voice/telemetry requires VIEWER role & Gujarati recovery warms in same speaker
+      expect(Reflect.getMetadata(REQUIRED_ROLE_KEY, VoiceCallingController.prototype.getTelemetry)).toBe(ApiKeyRole.VIEWER);
+
+      const prevKey = process.env.SARVAM_API_KEY;
+      const prevBase = process.env.PUBLIC_BASE_URL;
+      process.env.SARVAM_API_KEY = 'sarvam-gu-key';
+      process.env.PUBLIC_BASE_URL = 'https://example.test';
+      const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ');
+      const origFetch = global.fetch;
+      let fetchCalls = 0;
+      const guFetch = jest.fn().mockImplementation(async () => {
+        fetchCalls++;
+        if (fetchCalls > 3) {
+          // Subsequent turn fails Sarvam TTS -> must use pre-warmed gu-IN recovery clip cleanly without Polly
+          return { ok: false, status: 503 };
+        }
+        return { ok: true, json: async () => ({ audios: [wavBytes.toString('base64')] }) };
+      });
+      global.fetch = guFetch as never;
+      try {
+        const guMockSvc = {
+          getProvider: jest.fn(() => ({ verifyWebhookSignature: () => true })),
+          getOrCreateSettings: jest.fn().mockResolvedValue({
+            agentName: 'Aarav',
+            speakingSpeed: 1.0,
+            greetingMessage: 'Namaste!',
+            extraConfig: { sarvamSpeaker: 'ritu' },
+          }),
+          handleInboundCall: jest.fn().mockResolvedValue({ id: 'call-gu-1' }),
+          processCustomerUtterance: jest.fn().mockResolvedValue({
+            call: { id: 'call-gu-1' },
+            turnNumber: 1,
+            turn: { replyText: 'દુબઈ માટે વિગતો જણાવો.', detectedLanguage: 'gu', shouldHangup: false, geminiMs: 5 },
+          }),
+        };
+        const guCtrl = new VoiceCallingController(guMockSvc as never, {} as never);
+        const mkRes = () => {
+          const out: { body?: string } = {};
+          const res = { status: () => res, type: () => res, send: (b: string) => { out.body = b; return out; } };
+          return { res, out };
+        };
+
+        // Turn 1 in Gujarati succeeds & warms recovery:ritu:gu-IN
+        const g1 = mkRes();
+        await guCtrl.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-GU-1', SpeechResult: 'દુબઈ જવું છે', From: '+919876543210' },
+          { query: {} } as never,
+          g1.res as never,
+        );
+        expect(g1.out.body).toContain('<Play>https://example.test/api/voice/tts/');
+
+        // Turn 2 in Gujarati when Sarvam returns 503 uses cached Gujarati recovery clip (not Polly!)
+        const g2 = mkRes();
+        await guCtrl.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-GU-1', SpeechResult: 'બજેટ 50000', From: '+919876543210' },
+          { query: {} } as never,
+          g2.res as never,
+        );
+        expect(g2.out.body).toContain('<Play>https://example.test/api/voice/tts/');
+        expect(g2.out.body).not.toContain('Polly.');
+      } finally {
+        global.fetch = origFetch;
+        if (prevKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevKey;
+        if (prevBase === undefined) delete process.env.PUBLIC_BASE_URL;
+        else process.env.PUBLIC_BASE_URL = prevBase;
+      }
+    });
   });
 });

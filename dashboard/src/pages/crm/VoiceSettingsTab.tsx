@@ -88,11 +88,29 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
   const [greetLang, setGreetLang] = useState<'gu' | 'hi' | 'en'>('gu');
 
   // Playground state
-  const [testLang, setTestLang] = useState<'gu' | 'hi' | 'en'>('gu');
+  const [testLang, setTestLang] = useState<'gu' | 'hi' | 'en'>('en');
   const [testInput, setTestInput] = useState('');
   const [testReply, setTestReply] = useState('');
   const [testLoading, setTestLoading] = useState(false);
   const [voiceLoading, setVoiceLoading] = useState(false);
+  const audioRef = React.useRef<HTMLAudioElement | null>(null);
+
+  const SARVAM_VOICES = [
+    { id: 'priya', label: 'Priya (Female, BDE / Natural)' },
+    { id: 'ritu', label: 'Ritu (Female, Expressive)' },
+    { id: 'neha', label: 'Neha (Female, Friendly)' },
+    { id: 'pooja', label: 'Pooja (Female, Soft)' },
+    { id: 'anushka', label: 'Anushka (Female, Warm)' },
+    { id: 'manisha', label: 'Manisha (Female, Calm)' },
+    { id: 'vidya', label: 'Vidya (Female, Clear)' },
+    { id: 'aditya', label: 'Aditya (Male, Conversational)' },
+    { id: 'rahul', label: 'Rahul (Male, Friendly)' },
+    { id: 'rohan', label: 'Rohan (Male, Natural)' },
+    { id: 'abhilash', label: 'Abhilash (Male, Professional)' },
+    { id: 'karun', label: 'Karun (Male, Warm)' },
+    { id: 'hitesh', label: 'Hitesh (Male, Clear)' },
+    { id: 'arya', label: 'Arya (Neutral)' },
+  ];
 
   const extra = (settings.extraConfig || {}) as Record<string, any>;
   const setExtra = (patch: Record<string, unknown>) => {
@@ -135,6 +153,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
           message: msg,
           language: testLang,
           systemPrompt: extra.systemPrompt,
+          personaMode: (extra.personaMode as string) || 'jarvis_bde',
         }),
       });
       const data = await res.json();
@@ -152,22 +171,32 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
 
   const handleTestSarvam = async (textToSpeak: string) => {
     setVoiceLoading(true);
+    const chosenSpeaker = (extra.sarvamSpeaker as string) || 'priya';
+    const chosenPace = settings.speakingSpeed || 1.0;
     try {
       const res = await fetch('/api/voice/settings/test-sarvam', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
         body: JSON.stringify({
-          text: textToSpeak || 'Namaste! Welcome to Jainam Tours and Travellers.',
+          text:
+            textToSpeak ||
+            'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
           language: testLang,
-          speaker: extra.sarvamSpeaker || 'anushka',
+          speaker: chosenSpeaker,
+          pace: chosenPace,
         }),
       });
       const data = await res.json();
       if (data.ok && data.audioBase64) {
+        if (audioRef.current) {
+          audioRef.current.pause();
+          audioRef.current = null;
+        }
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
-        void audio.play();
-        onStatusMessage('Sarvam AI voice playback started.');
+        audioRef.current = audio;
+        await audio.play();
+        onStatusMessage(`Playing Sarvam voice: ${data.speaker || chosenSpeaker} (${chosenPace.toFixed(1)}x).`);
       } else {
         onStatusMessage(data.error || 'Sarvam AI voice test failed.');
       }
@@ -349,7 +378,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                       extraConfig: {
                         ...extra,
                         personaMode: 'jarvis_bde',
-                        sarvamSpeaker: 'anushka',
+                        sarvamSpeaker: 'priya',
                         personality: 'Professional',
                         communicationStyle: 'Warm and Friendly',
                       },
@@ -470,24 +499,15 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                 <label style={{ fontSize: 13, fontWeight: 600 }}>
                   Sarvam AI Speaker
                   <select
-                    value={extra.sarvamSpeaker || 'anushka'}
+                    value={(extra.sarvamSpeaker as string) || 'priya'}
                     onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
                     style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
                   >
-                    <option value="anushka">Anushka (Female, Natural Indian)</option>
-                    <option value="manisha">Manisha (Female, Warm)</option>
-                    <option value="vidya">Vidya (Female, Clear)</option>
-                    <option value="priya">Priya (Female, Conversational)</option>
-                    <option value="neha">Neha (Female, Friendly)</option>
-                    <option value="pooja">Pooja (Female, Soft)</option>
-                    <option value="ritu">Ritu (Female, Expressive)</option>
-                    <option value="abhilash">Abhilash (Male, Professional)</option>
-                    <option value="karun">Karun (Male, Warm)</option>
-                    <option value="hitesh">Hitesh (Male, Clear)</option>
-                    <option value="aditya">Aditya (Male, Conversational)</option>
-                    <option value="rahul">Rahul (Male, Friendly)</option>
-                    <option value="rohan">Rohan (Male, Natural)</option>
-                    <option value="arya">Arya (Neutral)</option>
+                    {SARVAM_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 <label style={{ fontSize: 13, fontWeight: 600 }}>
@@ -505,7 +525,12 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
               </div>
               <button
                 type="button"
-                onClick={() => void handleTestSarvam('Namaste! Jainam Tours and Travellers ma tamaru swagat che.')}
+                onClick={() =>
+                  void handleTestSarvam(
+                    settings.greetingMessage ||
+                      'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
+                  )
+                }
                 disabled={voiceLoading}
                 style={{
                   width: 'fit-content',
@@ -713,17 +738,36 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
           {section === 'playground' && (
             <>
               <h3 style={{ margin: 0, fontSize: 16, color: '#0f172a' }}>Test AI Agent Playground</h3>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
                 <select
                   value={testLang}
                   onChange={(e) => setTestLang(e.target.value as 'gu' | 'hi' | 'en')}
                   style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
                 >
+                  <option value="en">English</option>
                   <option value="gu">Gujarati</option>
                   <option value="hi">Hindi</option>
-                  <option value="en">English</option>
                 </select>
-                {['Dubai 5 days', 'We are 4 people', 'Budget is 50,000', 'Talk to human'].map((sc) => (
+                <select
+                  value={(extra.sarvamSpeaker as string) || 'priya'}
+                  onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
+                  style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                >
+                  {SARVAM_VOICES.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.label}
+                    </option>
+                  ))}
+                </select>
+                {((extra.personaMode as string) === 'travel'
+                  ? ['Dubai 5 days', 'We are 4 people', 'Budget is 50,000', 'Talk to human']
+                  : [
+                      'Yes, good time to talk',
+                      'We need AI development',
+                      'I want to speak with founder',
+                      'I am busy right now',
+                    ]
+                ).map((sc) => (
                   <button
                     key={sc}
                     type="button"

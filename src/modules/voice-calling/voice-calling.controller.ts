@@ -241,18 +241,27 @@ export class VoiceCallingController {
 
   @Post('settings/test-gemini')
   @RequireRole(ApiKeyRole.OPERATOR)
-  async testGemini(@Body() body: { message: string; language?: string; systemPrompt?: string }) {
+  async testGemini(
+    @Body() body: { message: string; language?: string; systemPrompt?: string; personaMode?: string },
+  ) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       return { ok: false, error: 'GEMINI_API_KEY is not configured on the server.' };
     }
     try {
+      const settings = await this.voiceService?.getOrCreateSettings?.().catch(() => null);
+      const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
+      const isJarvis =
+        body.personaMode === 'jarvis_bde' ||
+        extra.personaMode === 'jarvis_bde' ||
+        /priya|jarvis/i.test(settings?.agentName || '');
+      const defaultPrompt = isJarvis
+        ? `You are Priya, a polite, conversational female AI Business Development Executive calling on behalf of Jarvis Technolabs (9+ years experience in AI, automation, custom software, web/mobile apps, cloud). Speak naturally in ${body.language || 'en'} in 1-2 short sentences, ask only one clear question, handle founder/director requests politely by asking for the topic, and offer callback or WhatsApp if busy.`
+        : `You are Aarav, a friendly travel consultant for Jainam Tours & Travellers. Reply in ${body.language || 'en'} in 1-2 short sentences.`;
       const result = await this.geminiService.generateResponse({
         apiKey,
         model: process.env.GEMINI_MODEL || 'gemini-2.0-flash',
-        systemPrompt:
-          body.systemPrompt ||
-          'You are Aarav, a friendly travel consultant for Jainam Tours & Travellers. Reply in 1-2 short sentences.',
+        systemPrompt: body.systemPrompt?.trim() || defaultPrompt,
         message: body.message,
         timeoutMs: 10_000,
       });
@@ -264,12 +273,20 @@ export class VoiceCallingController {
 
   @Post('settings/test-sarvam')
   @RequireRole(ApiKeyRole.OPERATOR)
-  async testSarvam(@Body() body: { text: string; language?: string; speaker?: string }) {
+  async testSarvam(@Body() body: { text: string; language?: string; speaker?: string; pace?: number }) {
     const apiKey = process.env.SARVAM_API_KEY;
     if (!apiKey) {
       return { ok: false, error: 'SARVAM_API_KEY is not configured on the server.' };
     }
     try {
+      const settings = await this.voiceService?.getOrCreateSettings?.().catch(() => null);
+      const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
+      const speaker =
+        (body.speaker && body.speaker.trim()) ||
+        (extra.sarvamSpeaker as string) ||
+        process.env.SARVAM_SPEAKER ||
+        'priya';
+      const pace = Math.min(2.0, Math.max(0.5, Number(body.pace ?? settings?.speakingSpeed ?? 1.0) || 1.0));
       const langMap: Record<string, string> = { gu: 'gu-IN', hi: 'hi-IN', en: 'en-IN' };
       const targetLang = langMap[body.language || 'en'] || 'en-IN';
       const res = await fetch('https://api.sarvam.ai/text-to-speech', {
@@ -279,9 +296,10 @@ export class VoiceCallingController {
           'api-subscription-key': apiKey,
         },
         body: JSON.stringify({
-          inputs: [body.text || 'Namaste! Welcome to Jainam Tours and Travellers.'],
+          inputs: [body.text || 'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?'],
           target_language_code: targetLang,
-          speaker: body.speaker || 'anushka',
+          speaker,
+          pace,
           model: 'bulbul:v3',
         }),
       });
@@ -290,7 +308,7 @@ export class VoiceCallingController {
         return { ok: false, error: `Sarvam API error (${res.status}): ${errText.slice(0, 200)}` };
       }
       const data = (await res.json()) as { audios?: string[] };
-      return { ok: true, audioBase64: data.audios?.[0] || null, language: targetLang };
+      return { ok: true, audioBase64: data.audios?.[0] || null, language: targetLang, speaker, pace };
     } catch (err) {
       return { ok: false, error: (err as Error).message };
     }
@@ -406,6 +424,7 @@ export class VoiceCallingController {
               inputs: [replyText.slice(0, 500)],
               target_language_code: sarvamLang,
               speaker: sarvamSpeaker,
+              pace: Math.min(2.0, Math.max(0.5, Number(settings.speakingSpeed ?? 1.0) || 1.0)),
               model: 'bulbul:v3',
             }),
           });

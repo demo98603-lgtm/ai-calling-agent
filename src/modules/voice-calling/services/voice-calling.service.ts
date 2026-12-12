@@ -1113,7 +1113,7 @@ ${transcriptText}`;
           apiKey,
           message: prompt,
           temperature: 0.2,
-          maxTokens: 1024,
+          maxTokens: 2048,
         });
         rawText = (gRes.text || '{}')
           .replace(/^```json\s*/i, '')
@@ -1122,7 +1122,20 @@ ${transcriptText}`;
       } else {
         throw new Error('GeminiService is not available.');
       }
-      const parsed = JSON.parse(rawText) as Record<string, unknown>;
+      const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+      let parsed: Record<string, unknown>;
+      try {
+        parsed = JSON.parse(jsonMatch ? jsonMatch[0] : rawText) as Record<string, unknown>;
+      } catch {
+        parsed = {
+          summary: rawText.slice(0, 600),
+          intent: { category: 'Unclear', evidence: 'AI returned non-JSON summary' },
+          objections: [],
+          qualityDimensions: [],
+          suggestedActions: [],
+          improvementInsights: [],
+        };
+      }
       const result = {
         status: 'completed',
         analyzedAt: new Date().toISOString(),

@@ -576,4 +576,81 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
     expect(result).toMatchObject({ ok: false });
     expect(result.error).toContain('Gemini API error');
   });
+
+  it('handles Priya (Jarvis Technolabs BDE) opening, requirement discovery, founder request, busy callback/WhatsApp, and Gujarati responses', async () => {
+    const bdeSettings = {
+      id: 'set-bde',
+      agentName: 'Priya - Jarvis Technolabs BDE',
+      extraConfig: { personaMode: 'jarvis_bde' },
+    } as never;
+
+    const baseCall = {
+      id: 'call-bde-1',
+      language: 'en',
+      conversationStage: 'greeting',
+      extractedRequirements: {},
+    } as VoiceCall;
+
+    // 1. Permission granted -> Intro + discovery
+    const t1 = await aiEngine.processTurn({
+      call: baseCall,
+      utterance: 'Yes, you can talk right now.',
+      history: [],
+      settings: bdeSettings,
+    });
+    expect(t1.replyText).toContain('Jarvis Technolabs');
+    expect(t1.replyText).toContain('nine years');
+
+    // 2. Technology requirement -> New vs existing
+    const history1 = [{ speaker: 'ai', text: t1.replyText }] as never;
+    const t2 = await aiEngine.processTurn({
+      call: { ...baseCall, conversationStage: t1.nextStage, extractedRequirements: t1.extractedRequirements },
+      utterance: 'We are looking for AI development and automation.',
+      history: history1,
+      settings: bdeSettings,
+    });
+    expect(t2.extractedRequirements.technologyRequirement).toBe('AI & Automation');
+    expect(t2.replyText).toContain('build something new');
+    expect(t2.outcome).toBe('Interested – requirement identified');
+
+    // 3. Founder request -> politely gather topic instead of abrupt disconnect
+    const t3 = await aiEngine.processTurn({
+      call: baseCall,
+      utterance: 'I want to speak with the founder.',
+      history: [],
+      settings: bdeSettings,
+    });
+    expect(t3.shouldTransferToHuman).toBe(false);
+    expect(t3.outcome).toBe('Founder / Director discussion requested');
+    expect(t3.replyText.toLowerCase()).toContain('topic');
+
+    // 4. Busy customer -> callback -> WhatsApp
+    const t4Busy = await aiEngine.processTurn({
+      call: baseCall,
+      utterance: 'I am busy right now, no time.',
+      history: [],
+      settings: bdeSettings,
+    });
+    expect(t4Busy.outcome).toBe('Busy – follow-up needed');
+    expect(t4Busy.replyText.toLowerCase()).toContain('tomorrow');
+
+    const t4Wa = await aiEngine.processTurn({
+      call: { ...baseCall, extractedRequirements: t4Busy.extractedRequirements },
+      utterance: 'I will share details on WhatsApp.',
+      history: history1,
+      settings: bdeSettings,
+    });
+    expect(t4Wa.outcome).toBe('WhatsApp follow-up requested');
+    expect(t4Wa.offerWhatsAppShare).toBe(true);
+
+    // 5. Gujarati requirement turn
+    const tGu = await aiEngine.processTurn({
+      call: baseCall,
+      utterance: 'અમારે AI અને automation માટે વાત કરવી છે',
+      history: history1,
+      settings: bdeSettings,
+    });
+    expect(tGu.detectedLanguage).toBe('gu-en');
+    expect(tGu.replyText).toContain('existing system improve');
+  });
 });

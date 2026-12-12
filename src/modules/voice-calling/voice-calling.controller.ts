@@ -358,6 +358,11 @@ export class VoiceCallingController {
 
     if (providerName === 'twilio') {
       const settings = await this.voiceService.getOrCreateSettings();
+      const extra = (settings.extraConfig || {}) as Record<string, any>;
+      const sarvamSpeaker = (extra.sarvamSpeaker as string) || process.env.SARVAM_SPEAKER || 'anushka';
+      const isJarvis =
+        extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings.agentName || '');
+      const greetingsMap = (extra.greetings || {}) as Record<string, string>;
       const speech = String(body.SpeechResult || '').trim();
       const callSid = String(body.CallSid || '');
       let replyText = settings.greetingMessage;
@@ -376,6 +381,10 @@ export class VoiceCallingController {
         if (lang === 'gu' || lang === 'gu-en') gatherLang = 'gu-IN';
         else if (lang === 'hi' || lang === 'hi-en') gatherLang = 'hi-IN';
         else if (lang === 'ar') gatherLang = 'ar-AE';
+      } else if (isJarvis && !/jarvis/i.test(replyText || '')) {
+        replyText =
+          greetingsMap.en ||
+          'Hi, I am Priya, an AI Business Development Executive calling on behalf of Jarvis Technolabs. Is this the right time to talk?';
       }
 
       const safeText = replyText.replace(/[<>&'"]/g, ' ');
@@ -396,8 +405,8 @@ export class VoiceCallingController {
             body: JSON.stringify({
               inputs: [replyText.slice(0, 500)],
               target_language_code: sarvamLang,
-              speaker: process.env.SARVAM_SPEAKER || 'anushka',
-              model: 'bulbul:v2',
+              speaker: sarvamSpeaker,
+              model: 'bulbul:v3',
             }),
           });
           if (ttsRes.ok) {
@@ -441,12 +450,16 @@ export class VoiceCallingController {
         }
       }
 
+      const silencePrompt = isJarvis
+        ? 'Hello, are you still there? Let me know if now is a good time to talk, or we can coordinate later on WhatsApp.'
+        : 'Hello, are you still there? Please let me know how I can help you today.';
+
       const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Gather input="speech" action="${actionUrl}" method="POST" timeout="10" speechTimeout="2" speechModel="phone_call" enhanced="true" language="${gatherLang}">
     ${speakTag}
   </Gather>
-  <Say voice="Polly.Kajal-Neural" language="en-IN">Hello, are you still there? Please tell me which destination you are looking for.</Say>
+  <Say voice="Polly.Kajal-Neural" language="en-IN">${silencePrompt}</Say>
   <Redirect method="POST">${actionUrl}</Redirect>
 </Response>`;
       return res.status(200).type('text/xml').send(twiml);

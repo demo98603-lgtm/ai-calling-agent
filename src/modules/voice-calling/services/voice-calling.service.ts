@@ -258,13 +258,15 @@ export class VoiceCallingService {
       ? await this.contactsService.findById(call.crmContactId).catch(() => null)
       : null;
 
-    const turn = await this.aiEngine.processTurn({ call, utterance, history, contact });
+    const settings = await this.getOrCreateSettings().catch(() => null);
+    const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings });
 
     call.language = turn.detectedLanguage;
     call.conversationStage = turn.nextStage;
     call.extractedRequirements = turn.extractedRequirements;
     call.recommendedPackageIds = turn.recommendedPackages.map((p) => p.id);
     if (turn.selectedPackageId) call.selectedPackageId = turn.selectedPackageId;
+    if (turn.outcome) call.outcome = turn.outcome;
 
     if (turn.shouldTransferToHuman) {
       call.status = 'transferred';

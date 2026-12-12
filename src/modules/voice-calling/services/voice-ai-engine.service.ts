@@ -5,6 +5,7 @@ import { AiSettingsService } from '../../ai/services/ai-settings.service';
 import { TravelPackage } from '../../crm/entities/travel-package.entity';
 import { ConversationStage, SupportedVoiceLanguage, VoiceCall } from '../entities/voice-call.entity';
 import { VoiceCallTranscript } from '../entities/voice-call-transcript.entity';
+import { VoiceAgentSettings } from '../entities/voice-agent-settings.entity';
 import { CrmContact } from '../../crm/entities/crm-contact.entity';
 
 export interface VoiceTurnInput {
@@ -12,6 +13,7 @@ export interface VoiceTurnInput {
   utterance: string;
   history: VoiceCallTranscript[];
   contact?: CrmContact | null;
+  settings?: VoiceAgentSettings | null;
 }
 
 export interface VoiceTurnOutput {
@@ -24,6 +26,7 @@ export interface VoiceTurnOutput {
   shouldTransferToHuman: boolean;
   transferReason?: string;
   offerWhatsAppShare: boolean;
+  outcome?: string;
 }
 
 @Injectable()
@@ -49,9 +52,93 @@ export class VoiceAiEngineService {
     }
     // Romanized Gujarati / Hindi cues
     const lower = t.toLowerCase();
-    if (/\b(kem cho|maja ma|ketla|tamare|amare|bhai|chhe|su|kyare)\b/.test(lower)) return 'gu-en';
-    if (/\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek)\b/.test(lower)) return 'hi-en';
-    return fallback === 'gu' || fallback === 'hi' || fallback === 'ar' ? fallback : 'en';
+    if (/\b(kem cho|maja ma|ketla|tamare|amare|bhai|chhe|su|kyare|samay|nathi|karvi|karvu|mokli|tamara|hu)\b/.test(lower)) return 'gu-en';
+    if (/\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek|samajh|baad|kal|kare)\b/.test(lower)) return 'hi-en';
+    return fallback === 'gu' || fallback === 'hi' || fallback === 'ar' || fallback === 'gu-en' || fallback === 'hi-en'
+      ? fallback
+      : 'en';
+  }
+
+  isJarvisBdeMode(settings?: VoiceAgentSettings | null, utterance = '', existingReqs: Record<string, unknown> = {}): boolean {
+    const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
+    if (extra.personaMode === 'travel') return false;
+    if (extra.personaMode === 'jarvis_bde') return true;
+    if (/priya|jarvis/i.test(settings?.agentName || '') || /jarvis/i.test(settings?.businessInfo || '')) {
+      return true;
+    }
+    if (existingReqs.personaMode === 'jarvis_bde' || existingReqs.technologyRequirement || existingReqs.requestedFounderDiscussion) {
+      return true;
+    }
+    return /\b(jarvis|founder|director|automation|ai development|ai agent|software|modernization|web app|mobile app|product engineering|cloud solution)\b/i.test(
+      utterance,
+    );
+  }
+
+  extractBdeRequirements(
+    text: string,
+    existing: Record<string, unknown> = {},
+  ): Record<string, unknown> {
+    const updated: Record<string, unknown> = { ...existing, personaMode: 'jarvis_bde' };
+    const lower = text.toLowerCase();
+
+    if (/\b(ai agent|ai agents|ai development|artificial intelligence|genai|machine learning)\b/i.test(lower)) {
+      updated.technologyRequirement = 'AI & Automation';
+    } else if (/\b(automation|workflow|automate)\b/i.test(lower)) {
+      updated.technologyRequirement = 'AI & Automation';
+    } else if (/\b(mobile app|android|ios|flutter)\b/i.test(lower)) {
+      updated.technologyRequirement = 'Mobile Application';
+    } else if (/\b(web|website|portal|saas|platform)\b/i.test(lower)) {
+      updated.technologyRequirement = 'Web Application';
+    } else if (/\b(cloud|aws|azure|gcp|devops)\b/i.test(lower)) {
+      updated.technologyRequirement = 'Cloud Solutions';
+    } else if (/\b(moderniz|legacy|upgrade)\b/i.test(lower)) {
+      updated.technologyRequirement = 'Technology Modernization';
+    } else if (/\b(software|crm|erp|custom|product engineering|application)\b/i.test(lower)) {
+      updated.technologyRequirement = 'Custom Software';
+    }
+
+    if (/\b(new|scratch|build new|nava|navu|naya|develop)\b/i.test(lower)) {
+      updated.engagementType = 'new_build';
+    } else if (/\b(existing|improve|upgrade|modernize|fix|sudhar|purani)\b/i.test(lower)) {
+      updated.engagementType = 'improve_existing';
+    }
+
+    if (/\b(founder|director|owner|ceo|md|sir)\b/i.test(lower)) {
+      updated.requestedFounderDiscussion = true;
+      updated.outcome = 'Founder / Director discussion requested';
+    }
+
+    if (/\b(busy|no time|not a good time|call later|in a meeting|meeting ma|time nathi|baad mein|pachhi)\b/i.test(lower)) {
+      updated.busy = true;
+      if (!updated.outcome) updated.outcome = 'Busy – follow-up needed';
+    }
+
+    if (/\b(tomorrow|kal|kale|\d{1,2}\s*(?:am|pm)|morning|afternoon|evening)\b/i.test(lower) && (updated.busy || /callback|call back|call me/i.test(lower))) {
+      updated.callbackPreference = text.trim().slice(0, 120);
+      updated.outcome = 'Callback requested';
+    }
+
+    if (/\b(whatsapp|message|msg|ping)\b/i.test(lower)) {
+      updated.preferredChannel = 'whatsapp';
+      updated.outcome = 'WhatsApp follow-up requested';
+    }
+
+    if (/\b(not interested|no thanks|don't call|stop calling|no requirement|nothing right now|zaroorat nahi|nathi)\b/i.test(lower) && !updated.busy) {
+      updated.outcome = /\b(no requirement|nothing right now|zaroorat nahi)\b/i.test(lower)
+        ? 'No requirement currently'
+        : 'Not interested';
+    }
+
+    if (updated.technologyRequirement && !updated.requestedFounderDiscussion && !updated.busy) {
+      updated.outcome = 'Interested – requirement identified';
+      if (!updated.projectContext) updated.projectContext = text.trim().slice(0, 240);
+    }
+
+    if (existing.requestedFounderDiscussion && !existing.founderTopic && text.trim().length > 3 && !/\b(founder|director)\b/i.test(lower)) {
+      updated.founderTopic = text.trim().slice(0, 200);
+    }
+
+    return updated;
   }
 
   detectHandoverTrigger(text: string): { trigger: boolean; reason?: string } {
@@ -129,8 +216,13 @@ export class VoiceAiEngineService {
   }
 
   async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
-    const { call, utterance, history, contact } = input;
+    const { call, utterance, history, contact, settings } = input;
     const detectedLanguage = this.detectLanguage(utterance, call.language);
+
+    if (this.isJarvisBdeMode(settings, utterance, call.extractedRequirements || {})) {
+      return this.processBdeTurn({ ...input, settings }, detectedLanguage);
+    }
+
     const handover = this.detectHandoverTrigger(utterance);
 
     const mergedReqs = this.extractRequirementsFromText(utterance, {
@@ -338,5 +430,190 @@ export class VoiceAiEngineService {
     }
 
     return `I have noted your requirements for ${reqs.destination}. Let me connect you with our travel specialist for a custom quote.`;
+  }
+
+  private async processBdeTurn(
+    input: VoiceTurnInput,
+    detectedLanguage: SupportedVoiceLanguage,
+  ): Promise<VoiceTurnOutput> {
+    const { call, utterance, history, contact, settings } = input;
+    const mergedReqs = this.extractBdeRequirements(utterance, call.extractedRequirements || {});
+    const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
+    const customPrompt = typeof extra.systemPrompt === 'string' && extra.systemPrompt.trim() ? extra.systemPrompt.trim() : null;
+
+    let nextStage: ConversationStage = call.conversationStage || 'greeting';
+    if (mergedReqs.outcome === 'Not interested' || mergedReqs.outcome === 'No requirement currently') {
+      nextStage = 'completed';
+    } else if (mergedReqs.busy || mergedReqs.callbackPreference || mergedReqs.preferredChannel === 'whatsapp') {
+      nextStage = 'follow_up';
+    } else if (mergedReqs.requestedFounderDiscussion) {
+      nextStage = 'handover';
+    } else if (mergedReqs.technologyRequirement && !mergedReqs.engagementType) {
+      nextStage = 'details';
+    } else if (mergedReqs.technologyRequirement) {
+      nextStage = 'crm_sync';
+    } else {
+      nextStage = 'requirements';
+    }
+
+    const offerWhatsAppShare = mergedReqs.preferredChannel === 'whatsapp';
+    const apiKey = await this.resolveGeminiApiKey();
+
+    if (apiKey && this.geminiService) {
+      try {
+        const systemPrompt = this.buildBdeSystemPrompt(
+          detectedLanguage,
+          nextStage,
+          mergedReqs,
+          history,
+          contact,
+          customPrompt,
+        );
+        const geminiRes = await this.geminiService.generateResponse({
+          apiKey,
+          systemPrompt,
+          history: history.slice(-12).map((h) => ({
+            role: h.speaker === 'customer' ? 'user' : 'model',
+            text: h.text,
+          })),
+          message: utterance,
+          temperature: 0.45,
+          maxTokens: 200,
+          timeoutMs: 6000,
+        });
+        if (geminiRes.text?.trim()) {
+          return {
+            replyText: geminiRes.text.trim(),
+            detectedLanguage,
+            nextStage,
+            extractedRequirements: mergedReqs,
+            recommendedPackages: [],
+            selectedPackageId: null,
+            shouldTransferToHuman: false,
+            offerWhatsAppShare,
+            outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+          };
+        }
+      } catch {
+        // Fall through to grounded deterministic BDE reply
+      }
+    }
+
+    const replyText = this.buildBdeDeterministicReply(detectedLanguage, utterance, mergedReqs, history);
+    return {
+      replyText,
+      detectedLanguage,
+      nextStage,
+      extractedRequirements: mergedReqs,
+      recommendedPackages: [],
+      selectedPackageId: null,
+      shouldTransferToHuman: false,
+      offerWhatsAppShare,
+      outcome: typeof mergedReqs.outcome === 'string' ? mergedReqs.outcome : undefined,
+    };
+  }
+
+  private buildBdeSystemPrompt(
+    lang: SupportedVoiceLanguage,
+    stage: ConversationStage,
+    reqs: Record<string, unknown>,
+    history: VoiceCallTranscript[],
+    contact?: CrmContact | null,
+    customOverride?: string | null,
+  ): string {
+    if (customOverride) {
+      return `${customOverride}\nLanguage: ${lang}. Stage: ${stage}. Collected requirements: ${JSON.stringify(reqs)}. Never repeat greetings.`;
+    }
+    const introAlreadySpoken = history.some((h) => h.speaker === 'ai' && /nine years|9\+ years|digital transformation|ai and automation/i.test(h.text));
+    return [
+      'You are Priya, a polite, confident, conversational female AI Business Development Executive calling on behalf of Jarvis Technolabs.',
+      'Jarvis Technolabs is a digital transformation and technology company with more than 9 years of experience in AI and automation, custom software, web and mobile applications, product engineering, cloud solutions, and technology modernization.',
+      'STRICT CONVERSATION RULES:',
+      '1. Speak naturally like a real female human executive in 1-2 short conversational sentences (max 35 words). Never sound robotic or scripted.',
+      '2. First briefly acknowledge what the customer just said ("I understand", "Absolutely", "બરાબર", "જી") before asking ONLY ONE clear question.',
+      introAlreadySpoken
+        ? '3. The company introduction has ALREADY been spoken. Do NOT repeat the greeting or company introduction.'
+        : '3. If the customer just agreed it is a good time to talk, say "Great, thank you.", briefly introduce Jarvis Technolabs (9+ years, AI, automation, custom software, web/mobile, cloud), and ask if they are planning any software, AI, automation, or modernization initiatives.',
+      '4. NEVER ask for information already listed in Collected requirements below.',
+      `5. Language: Respond in ${lang}. If Gujarati or Hindi (or mixed gu-en / hi-en), use natural everyday wording and keep technical terms (AI, Automation, Software, CRM, Cloud) in English naturally.`,
+      '6. If the customer wants to speak with the founder/director: say "Absolutely, I understand. I am calling from Jarvis Technolabs to understand your requirements so I can help arrange a more relevant discussion with our founder and consulting team." Then politely ask what topic they would like to discuss. Never pretend to be the founder or confirm an unbooked meeting.',
+      '7. If the customer says they are busy: say "No problem at all. I understand you are busy." Then ask if tomorrow works for a callback and what time, or offer WhatsApp coordination. Never pressure them.',
+      '8. Never fabricate prices, timelines, client case studies, or claim a WhatsApp message was sent unless confirmed.',
+      '9. Respect requests to end the call immediately and politely.',
+      `Current stage: ${stage}. Known CRM contact: ${contact ? contact.name : 'Prospect'}.`,
+      `Collected requirements: ${JSON.stringify(reqs)}.`,
+    ].join('\n');
+  }
+
+  private buildBdeDeterministicReply(
+    lang: SupportedVoiceLanguage,
+    utterance: string,
+    reqs: Record<string, unknown>,
+    history: VoiceCallTranscript[],
+  ): string {
+    const isGu = lang === 'gu' || lang === 'gu-en';
+    const isHi = lang === 'hi' || lang === 'hi-en';
+    const lower = utterance.toLowerCase();
+    const introAlreadySpoken = history.some((h) => h.speaker === 'ai' && /nine years|9\+ years|digital transformation|ai and automation/i.test(h.text));
+
+    // Busy / callback / WhatsApp branch
+    if (reqs.preferredChannel === 'whatsapp') {
+      if (isGu) return 'ચોક્કસ, તમે અમને WhatsApp કરી શકો છો. તમારો ખૂબ ખૂબ આભાર. તમારો દિવસ શુભ રહે!';
+      if (isHi) return 'Bilkul, aap humein WhatsApp par message kar sakte hain. Aapke samay ke liye dhanyavaad!';
+      return 'Certainly. Please feel free to message us on WhatsApp. Thank you for your time. Have a wonderful day!';
+    }
+    if (reqs.callbackPreference) {
+      if (isGu) return `બરાબર, અમે તમારો callback note કરી લીધો છે. તમે ઇચ્છો તો WhatsApp પર પણ સમય share કરી શકો છો. આભાર!`;
+      if (isHi) return 'Theek hai, maine aapka callback time note kar liya hai. Aapke samay ke liye bahut dhanyavaad!';
+      return 'Understood, I have noted your preferred callback timing. Thank you for your time and have a great day!';
+    }
+    if (reqs.busy && /\b(no|nahi|nathi|don't|dont)\b/i.test(lower) && introAlreadySpoken) {
+      if (isGu) return 'બિલકુલ, કોઈ વાંધો નહીં. તમે મને WhatsApp પર પણ તમારો convenient સમય જણાવી શકો છો.';
+      if (isHi) return 'Koi baat nahi. Aap apna convenient time WhatsApp par bhi share kar sakte hain.';
+      return "That's absolutely fine. You can also share a convenient time with me over WhatsApp, and we can coordinate accordingly.";
+    }
+    if (reqs.busy) {
+      if (isGu) return 'બિલકુલ, કોઈ વાંધો નહીં. તમારા માટે કાલે કયો સમય convenient રહેશે?';
+      if (isHi) return 'Koi baat nahi, main samajh sakti hoon aap busy hain. Kya kal baat karne ke liye koi sahi samay rahega?';
+      return "No problem at all. I understand you're busy. Would tomorrow be a convenient time for a callback? What time would work best for you?";
+    }
+
+    // Founder / Director request branch
+    if (reqs.requestedFounderDiscussion && !reqs.founderTopic) {
+      if (isGu) return 'બિલકુલ, હું સમજી શકું છું. અમારા founder અને consulting team સાથે યોગ્ય discussion ગોઠવવા માટે, તમે ટૂંકમાં જણાવી શકો કે કયા topic પર વાત કરવી છે?';
+      if (isHi) return 'Bilkul, main samajh sakti hoon. Hamare founder aur consulting team ke saath sahi discussion arrange karne ke liye, kya aap bata sakte hain ki aap kis topic par baat karna chahte hain?';
+      return "Absolutely, I understand. I'm calling from Jarvis Technolabs to understand your requirements so I can help arrange a more relevant discussion with our founder and consulting team. May I know briefly what topic you'd like to discuss?";
+    }
+
+    // Not interested branch
+    if (reqs.outcome === 'Not interested' || reqs.outcome === 'No requirement currently') {
+      if (isGu) return 'બરાબર, તમારો સમય આપવા બદલ ખૂબ ખૂબ આભાર. ભવિષ્યમાં કોઈ requirement હોય તો ચોક્કસ જણાવજો.';
+      if (isHi) return 'Theek hai, aapka samay dene ke liye bahut dhanyavaad. Aage kabhi requirement ho toh zaroor batayega.';
+      return 'Understood, thank you very much for your time today. Feel free to reach out if you ever need any technology support in the future.';
+    }
+
+    // Permission / Company Intro
+    if (!introAlreadySpoken && !reqs.technologyRequirement && /\b(yes|yeah|sure|ok|okay|haan|ha|bolo|bol|ji)\b/i.test(lower)) {
+      if (isGu) return 'ખૂબ ખૂબ આભાર. Jarvis Technolabs છેલ્લા 9 વર્ષથી AI, Automation, Custom Software અને Web-Mobile Apps માં કામ કરે છે. શું તમે અત્યારે કોઈ નવું software કે AI initiative plan કરી રહ્યા છો?';
+      if (isHi) return 'Dhanyavaad. Jarvis Technolabs pichhle 9 saalon se AI, Automation, Custom Software aur Web-Mobile applications mein kaam kar rahi hai. Kya aap abhi koi naya software ya AI initiative plan kar rahe hain?';
+      return "Great, thank you. Jarvis Technolabs is a digital transformation and technology company with more than nine years of experience in AI, automation, custom software, web and mobile apps, and cloud solutions. Are you currently planning any new technology initiatives?";
+    }
+
+    // Requirement Discovery -> New vs Improve Existing
+    if (reqs.technologyRequirement && !reqs.engagementType) {
+      if (isGu) return `અચ્છા, હું સમજી શકું છું. તમે અત્યારે ${reqs.technologyRequirement} માટે કંઈ નવું build કરવાનું વિચારી રહ્યા છો કે existing system improve કરવી છે?`;
+      if (isHi) return `Bahut achha. Kya aap ${reqs.technologyRequirement} mein kuch naya build karne ki soch rahe hain ya existing system improve karna chahte hain?`;
+      return `That's a great area. We work on ${reqs.technologyRequirement}. Are you planning to build something new, or are you looking to improve an existing system?`;
+    }
+
+    if (reqs.technologyRequirement && reqs.engagementType) {
+      if (isGu) return 'બરાબર. હું આ details અમારી consulting team સાથે share કરીશ. તમારા માટે કાલે discussion માટે કયો સમય convenient રહેશે કે હું WhatsApp પર details મોકલું?';
+      if (isHi) return 'Bilkul samajh gayi. Main yeh details hamari consulting team ke saath share karungi. Kal discussion ke liye kaunsa samay convenient rahega ya main WhatsApp karun?';
+      return 'Got it, thank you for sharing that. Would you prefer to schedule a brief call with our consulting team tomorrow, or should we coordinate on WhatsApp?';
+    }
+
+    if (isGu) return 'અચ્છા, હું સમજી શકું છું. શું તમે તમારી business કે technology requirement વિશે થોડું વધુ જણાવી શકો?';
+    if (isHi) return 'Ji, main samajh sakti hoon. Kya aap apni business ya technology requirement ke baare mein thoda aur bata sakte hain?';
+    return 'I understand. Could you share a little more about what technology or business goals you are currently focusing on?';
   }
 }

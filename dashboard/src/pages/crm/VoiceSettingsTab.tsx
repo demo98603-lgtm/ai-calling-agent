@@ -334,7 +334,53 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
         >
           {section === 'profile' && (
             <>
-              <h3 style={{ margin: 0, fontSize: 16, color: '#0f172a' }}>Agent Profile</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                <h3 style={{ margin: 0, fontSize: 16, color: '#0f172a' }}>Agent Profile</h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onChange({
+                      ...settings,
+                      agentName: 'Priya - Jarvis Technolabs BDE',
+                      businessInfo:
+                        'Jarvis Technolabs — Digital Transformation & Technology Company (9+ years): AI & Automation, Custom Software, Web & Mobile Apps, Product Engineering, Cloud Solutions.',
+                      greetingMessage:
+                        'Hi, I am Priya, an AI Business Development Executive calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
+                      extraConfig: {
+                        ...extra,
+                        personaMode: 'jarvis_bde',
+                        sarvamSpeaker: 'anushka',
+                        personality: 'Professional',
+                        communicationStyle: 'Warm and Friendly',
+                      },
+                    });
+                    onStatusMessage('Loaded Priya (Jarvis Technolabs BDE) preset — click Save Changes to apply.');
+                  }}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: '1px solid #bfdbfe',
+                    background: '#eff6ff',
+                    color: '#1d4ed8',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  Load Priya (Jarvis Technolabs BDE)
+                </button>
+              </div>
+              <label style={{ fontSize: 13, fontWeight: 600 }}>
+                Conversation Persona Mode
+                <select
+                  value={(extra.personaMode as string) || 'jarvis_bde'}
+                  onChange={(e) => setExtra({ personaMode: e.target.value })}
+                  style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
+                >
+                  <option value="jarvis_bde">Jarvis Technolabs — Business Development Executive (Priya)</option>
+                  <option value="travel">Jainam Tours &amp; Travellers — Travel Consultant</option>
+                </select>
+              </label>
               <label style={{ fontSize: 13, fontWeight: 600 }}>
                 AI Agent Name
                 <input

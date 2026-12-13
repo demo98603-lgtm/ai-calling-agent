@@ -1585,4 +1585,469 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       }
     });
   });
+
+  describe('Sarvam Bulbul V3 & Bulbul V4 Flash Model Integration', () => {
+    it('preserves V3 default, rejects invalid Gujarati V4 presets, validates verified Hindi/English V4 presets, and rejects incompatible combos', () => {
+      const {
+        GUJARATI_V4_UNVERIFIED_MESSAGE,
+        VERIFIED_SARVAM_V4_PERSONAS,
+        resolveSarvamModel,
+        resolveSarvamSpeakerForModel,
+        validateV4PersonaId,
+      } = require('../voice-calling.controller');
+
+      // 1. Missing/default V3, explicit V3, explicit V4, invalid model rejection
+      expect(resolveSarvamModel(undefined)).toBe('bulbul:v3');
+      expect(resolveSarvamModel('')).toBe('bulbul:v3');
+      expect(resolveSarvamModel('bulbul:v3')).toBe('bulbul:v3');
+      expect(resolveSarvamModel('bulbul:v4-flash')).toBe('bulbul:v4-flash');
+      expect(() => resolveSarvamModel('bulbul:v99')).toThrow('Unsupported Sarvam TTS model');
+
+      // 2. V3 default preservation & V3 rejects V4 persona format
+      expect(resolveSarvamSpeakerForModel({ model: 'bulbul:v3', rawSpeaker: undefined }).speaker).toBe('priya');
+      expect(resolveSarvamSpeakerForModel({ model: 'bulbul:v3', rawSpeaker: 'Priya' }).speaker).toBe('priya');
+      expect(() =>
+        resolveSarvamSpeakerForModel({ model: 'bulbul:v3', rawSpeaker: 'kavya_hi_conversational' }),
+      ).toThrow('incompatible with bulbul:v3');
+
+      // 3. Only live-verified Hindi and English V4 presets are exposed
+      expect(VERIFIED_SARVAM_V4_PERSONAS.map((p: { id: string }) => p.id)).toEqual([
+        'simran_en_customer',
+        'kavya_hi_conversational',
+      ]);
+      expect(resolveSarvamSpeakerForModel({ model: 'bulbul:v4-flash', rawSpeaker: undefined }).speaker).toBe(
+        'simran_en_customer',
+      );
+      expect(validateV4PersonaId('kavya_hi_conversational').valid).toBe(true);
+      expect(validateV4PersonaId('simran_en_customer').valid).toBe(true);
+
+      // 4. V4 rejects legacy V3 short speaker IDs
+      expect(() => resolveSarvamSpeakerForModel({ model: 'bulbul:v4-flash', rawSpeaker: 'priya' })).toThrow(
+        'legacy Bulbul V3 voice ID',
+      );
+      expect(() => resolveSarvamSpeakerForModel({ model: 'bulbul:v4-flash', rawSpeaker: 'ritu' })).toThrow(
+        'legacy Bulbul V3 voice ID',
+      );
+
+      // 5. Invalid Gujarati V4 preset rejection & unverified Gujarati rejection
+      const invalidGuCheck = validateV4PersonaId('simran_gu_conversational');
+      expect(invalidGuCheck.valid).toBe(false);
+      expect(invalidGuCheck.error).toBe(GUJARATI_V4_UNVERIFIED_MESSAGE);
+      expect(() =>
+        resolveSarvamSpeakerForModel({ model: 'bulbul:v4-flash', rawSpeaker: 'simran_gu_conversational' }),
+      ).toThrow(GUJARATI_V4_UNVERIFIED_MESSAGE);
+      expect(() =>
+        resolveSarvamSpeakerForModel({
+          model: 'bulbul:v4-flash',
+          rawSpeaker: 'simran_en_customer',
+          targetLanguageCode: 'gu-IN',
+          enforceLanguageCompatibility: true,
+        }),
+      ).toThrow(GUJARATI_V4_UNVERIFIED_MESSAGE);
+      expect(validateV4PersonaId('invalid_format').valid).toBe(false);
+      expect(validateV4PersonaId('foo_xx_ads').valid).toBe(false);
+      expect(() =>
+        resolveSarvamSpeakerForModel({
+          model: 'bulbul:v4-flash',
+          rawSpeaker: 'kavya_hi_conversational',
+          targetLanguageCode: 'en-IN',
+          enforceLanguageCompatibility: true,
+        }),
+      ).toThrow('not compatible with en-IN');
+    });
+
+    it('builds distinct static cache keys across models, speakers, languages, and prompts', () => {
+      const { buildSarvamStaticCacheKey } = require('../voice-calling.controller');
+
+      const kV3 = buildSarvamStaticCacheKey({
+        model: 'bulbul:v3',
+        speaker: 'priya',
+        language: 'gu-IN',
+        promptId: 'recovery',
+      });
+      const kV4 = buildSarvamStaticCacheKey({
+        model: 'bulbul:v4-flash',
+        speaker: 'kavya_hi_conversational',
+        language: 'hi-IN',
+        promptId: 'recovery',
+      });
+      const kDiffSpeaker = buildSarvamStaticCacheKey({
+        model: 'bulbul:v3',
+        speaker: 'ritu',
+        language: 'gu-IN',
+        promptId: 'recovery',
+      });
+      const kDiffLang = buildSarvamStaticCacheKey({
+        model: 'bulbul:v3',
+        speaker: 'priya',
+        language: 'hi-IN',
+        promptId: 'recovery',
+      });
+
+      expect(new Set([kV3, kV4, kDiffSpeaker, kDiffLang]).size).toBe(4);
+    });
+
+    it('parses structured Sarvam errors, extracts full speaker lists beyond 240 chars, and redacts secrets', () => {
+      const {
+        extractSarvamAvailableSpeakers,
+        parseSarvamErrorResponse,
+      } = require('../voice-calling.controller');
+
+      const secret = 'sk_live_secret_token_9988';
+      const longSpeakers = [
+        'aayan_hi_conversational',
+        'amit_hi_conversational',
+        'ashutosh_hi_conversational',
+        'kabir_hi_conversational',
+        'kavya_hi_conversational',
+        'priya_hi_customer',
+        'ritu_en_conversational',
+        'rohan_en_narration',
+        'simran_en_customer',
+        'varun_hi_banking',
+        'vidya_en_banking',
+        'sumit_hi_ads',
+        'dev_en_ads',
+        'shreya_hi_customer',
+      ];
+      const rawJsonError = JSON.stringify({
+        error: {
+          message: `Speaker 'bad_custom_speaker' is not recognized with Authorization: Bearer ${secret} (api-subscription-key=${secret}). Available speakers for bulbul:v4-flash are: ${longSpeakers.join(', ')}`,
+          code: 'invalid_request_error',
+          request_id: 'req-v4-err-1',
+        },
+      });
+      expect(rawJsonError.length).toBeGreaterThan(240);
+
+      const extracted = extractSarvamAvailableSpeakers(rawJsonError);
+      expect(extracted).toEqual(longSpeakers);
+
+      const parsed = parseSarvamErrorResponse(400, rawJsonError, [secret]);
+      expect(parsed.status).toBe(400);
+      expect(parsed.code).toBe('invalid_request_error');
+      expect(parsed.availableSpeakers).toEqual(longSpeakers);
+      expect(parsed.userMessage).toContain('Provider returned 14 available speaker(s):');
+      expect(parsed.userMessage).toContain('(+2 more)');
+      expect(parsed.userMessage).not.toContain(secret);
+      expect(parsed.message).not.toContain(secret);
+    });
+
+    it('supports V3 + V4 Hindi/English in testSarvam, extracts provider speakers on 400, rejects Gujarati V4 fallback, and redacts secrets', async () => {
+      const prevKey = process.env.SARVAM_API_KEY;
+      const secretKey = 'sk_test_sarvam_super_secret_9876';
+      process.env.SARVAM_API_KEY = secretKey;
+
+      const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ');
+      const origFetch = global.fetch;
+      const fetchMock = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ audios: [wavBytes.toString('base64')] }),
+      });
+      global.fetch = fetchMock as never;
+
+      try {
+        const mockSvc = {
+          getOrCreateSettings: jest.fn().mockResolvedValue({
+            speakingSpeed: 1.0,
+            extraConfig: { sarvamSpeaker: 'priya' },
+          }),
+        };
+        const controller = new VoiceCallingController(mockSvc as never, {} as never);
+
+        // Omitted model keeps bulbul:v3 + priya default + explicit wav output
+        const resDefault = await controller.testSarvam({ text: 'Hello', language: 'en' });
+        expect(resDefault).toMatchObject({ ok: true, model: 'bulbul:v3', speaker: 'priya', language: 'en-IN' });
+
+        // Verified Hindi V4 preset
+        const resV4Hi = await controller.testSarvam({
+          text: 'नमस्ते',
+          language: 'hi',
+          model: 'bulbul:v4-flash',
+          speaker: 'kavya_hi_conversational',
+        });
+        expect(resV4Hi).toMatchObject({
+          ok: true,
+          model: 'bulbul:v4-flash',
+          speaker: 'kavya_hi_conversational',
+          language: 'hi-IN',
+        });
+
+        // Verified English V4 preset
+        const resV4En = await controller.testSarvam({
+          text: 'Hello there',
+          language: 'en',
+          model: 'bulbul:v4-flash',
+          speaker: 'simran_en_customer',
+        });
+        expect(resV4En).toMatchObject({
+          ok: true,
+          model: 'bulbul:v4-flash',
+          speaker: 'simran_en_customer',
+          language: 'en-IN',
+        });
+
+        const body0 = JSON.parse(String((fetchMock.mock.calls[0][1] as { body: string }).body));
+        const body1 = JSON.parse(String((fetchMock.mock.calls[1][1] as { body: string }).body));
+        const body2 = JSON.parse(String((fetchMock.mock.calls[2][1] as { body: string }).body));
+        expect(body0).toMatchObject({ model: 'bulbul:v3', speaker: 'priya', output_audio_codec: 'wav' });
+        expect(body1).toMatchObject({
+          model: 'bulbul:v4-flash',
+          speaker: 'kavya_hi_conversational',
+          output_audio_codec: 'wav',
+        });
+        expect(body2).toMatchObject({
+          model: 'bulbul:v4-flash',
+          speaker: 'simran_en_customer',
+          output_audio_codec: 'wav',
+        });
+
+        // Invalid model, V3 speaker on V4, and unverified Gujarati V4 rejected before network call
+        await expect(controller.testSarvam({ text: 'Hi', model: 'bulbul:invalid' })).rejects.toThrow();
+        await expect(
+          controller.testSarvam({ text: 'Hi', model: 'bulbul:v4-flash', speaker: 'priya' }),
+        ).rejects.toThrow();
+        await expect(
+          controller.testSarvam({
+            text: 'નમસ્તે',
+            language: 'gu',
+            model: 'bulbul:v4-flash',
+            speaker: 'simran_gu_conversational',
+          }),
+        ).rejects.toThrow('Gujarati V4 voice not yet verified. Please use Bulbul V3 + Priya.');
+
+        // Provider 400 error extracts available speakers list without exposing secrets
+        fetchMock.mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () =>
+            JSON.stringify({
+              error: {
+                message: `Speaker 'custom_hi_speaker' is not recognized for api-subscription-key=${secretKey}. Available speakers for bulbul:v4-flash are: aayan_hi_conversational, amit_hi_conversational, kavya_hi_conversational, simran_en_customer`,
+                code: 'invalid_request_error',
+              },
+            }),
+        });
+        const resBadPersona = await controller.testSarvam({
+          text: 'नमस्ते',
+          language: 'hi',
+          model: 'bulbul:v4-flash',
+          speaker: 'custom_hi_speaker',
+        });
+        expect(resBadPersona.ok).toBe(false);
+        expect(resBadPersona.error).toContain('Sarvam API error (400)');
+        expect(resBadPersona.availableSpeakers).toEqual([
+          'aayan_hi_conversational',
+          'amit_hi_conversational',
+          'kavya_hi_conversational',
+          'simran_en_customer',
+        ]);
+        expect(resBadPersona.error).not.toContain(secretKey);
+        expect(JSON.stringify(resBadPersona)).not.toContain(secretKey);
+      } finally {
+        global.fetch = origFetch;
+        if (prevKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevKey;
+      }
+    });
+
+    it('isolates webhook cached prompts between V3 and V4, enforces updateSettings rules, and verifies UI Gujarati fallback without removed preset', async () => {
+      const fs = require('fs');
+      const path = require('path');
+      const settingsUiSrc = fs.readFileSync(
+        path.resolve(__dirname, '../../../../dashboard/src/pages/crm/VoiceSettingsTab.tsx'),
+        'utf8',
+      );
+      expect(settingsUiSrc).not.toContain('simran_gu_conversational');
+      expect(settingsUiSrc).toContain('Gujarati V4 voice not yet verified. Please use Bulbul V3 + Priya.');
+      expect(settingsUiSrc).toContain('kavya_hi_conversational');
+      expect(settingsUiSrc).toContain('simran_en_customer');
+
+      const configSrc = fs.readFileSync(path.resolve(__dirname, '../sarvam-tts.config.ts'), 'utf8');
+      expect(configSrc).not.toContain('simran_gu_conversational');
+
+      const prevKey = process.env.SARVAM_API_KEY;
+      const prevBase = process.env.PUBLIC_BASE_URL;
+      const secretKey = 'sk_sarvam_webhook_secret_4321';
+      process.env.SARVAM_API_KEY = secretKey;
+      process.env.PUBLIC_BASE_URL = 'https://example.test';
+
+      const wavBytes = Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt ');
+      const origFetch = global.fetch;
+      let mode: 'v3' | 'v4' = 'v3';
+      let callCount = 0;
+      const fetchMock = jest.fn().mockImplementation(async (_url: string, init?: { body?: string }) => {
+        callCount++;
+        const parsed = JSON.parse(String(init?.body || '{}'));
+        if (callCount > 6) {
+          return { ok: false, status: 503 };
+        }
+        return {
+          ok: true,
+          json: async () => ({
+            audios: [Buffer.from(`${wavBytes.toString()}-${parsed.model}-${parsed.speaker}`).toString('base64')],
+          }),
+        };
+      });
+      global.fetch = fetchMock as never;
+      const logSpy = jest.spyOn(console, 'log').mockImplementation(() => undefined);
+
+      try {
+        const mockWebhookService = {
+          getProvider: jest.fn(() => ({ verifyWebhookSignature: () => true })),
+          getOrCreateSettings: jest.fn().mockImplementation(async () => ({
+            agentName: 'Priya - Jarvis Technolabs BDE',
+            speakingSpeed: 1.0,
+            greetingMessage: 'Hi!',
+            extraConfig:
+              mode === 'v3'
+                ? { sarvamModel: 'bulbul:v3', sarvamSpeaker: 'priya', personaMode: 'jarvis_bde' }
+                : { sarvamModel: 'bulbul:v4-flash', sarvamSpeaker: 'simran_en_customer', personaMode: 'jarvis_bde' },
+          })),
+          handleInboundCall: jest.fn().mockResolvedValue({ id: 'call-v3v4-1' }),
+          processCustomerUtterance: jest.fn().mockResolvedValue({
+            call: { id: 'call-v3v4-1' },
+            turnNumber: 1,
+            turn: {
+              replyText: 'Great, how can we help with your software or travel plan?',
+              detectedLanguage: 'en',
+              geminiMs: 18,
+              shouldHangup: false,
+            },
+          }),
+        };
+
+        const controller = new VoiceCallingController(mockWebhookService as never, {} as never);
+        const mkRes = () => {
+          const out: { body?: string } = {};
+          const res = {
+            status: () => res,
+            type: () => res,
+            send: (b: string) => {
+              out.body = b;
+              return out;
+            },
+          };
+          return { res, out };
+        };
+
+        // 1. V3 turn warms V3 silence & recovery caches
+        const v3Res = mkRes();
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-V3', SpeechResult: 'Hello V3', From: '+919876543210' },
+          { query: {} } as never,
+          v3Res.res as never,
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+
+        // 2. Switch settings to V4 Flash -> MUST NOT reuse V3 cache
+        mode = 'v4';
+        const v4Res = mkRes();
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-V4', SpeechResult: 'Hello V4', From: '+919876543210' },
+          { query: {} } as never,
+          v4Res.res as never,
+        );
+        expect(fetchMock).toHaveBeenCalledTimes(6);
+
+        const v4Bodies = fetchMock.mock.calls.slice(3, 6).map((c) => JSON.parse(String((c[1] as { body: string }).body)));
+        for (const b of v4Bodies) {
+          expect(b.model).toBe('bulbul:v4-flash');
+          expect(b.speaker).toBe('simran_en_customer');
+          expect(b.speech_sample_rate).toBe(8000);
+          expect(b.output_audio_codec).toBe('wav');
+        }
+
+        // 3. Subsequent V4 outage uses V4-scoped same-speaker recovery clip without Polly fallback
+        const v4FailRes = mkRes();
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-V4-FAIL', SpeechResult: 'Retry check', From: '+919876543210' },
+          { query: {} } as never,
+          v4FailRes.res as never,
+        );
+        expect(v4FailRes.out.body).toContain('<Play>https://example.test/api/voice/tts/');
+        expect(v4FailRes.out.body).not.toContain('Polly.');
+
+        // Verify [VoiceLatency] fields & no secret exposure
+        const allLogs = logSpy.mock.calls.map((c) => String(c[0]));
+        const latencyLines = allLogs.filter((l) => l.startsWith('[VoiceLatency] '));
+        expect(latencyLines.length).toBeGreaterThanOrEqual(3);
+        const v4Latency = JSON.parse(latencyLines[1].replace(/^\[VoiceLatency\]\s*/, ''));
+        expect(v4Latency).toEqual(
+          expect.objectContaining({
+            model: 'bulbul:v4-flash',
+            speaker: 'simran_en_customer',
+            language: 'en-IN',
+            geminiDurationMs: 18,
+            shouldHangup: false,
+          }),
+        );
+        expect(allLogs.join('\n')).not.toContain(secretKey);
+
+        // 4. VoiceCallingService.updateSettings rejects unverified Gujarati V4 preset and accepts verified V4 Hindi/English
+        const settingsRepo = createMockRepo([
+          {
+            id: 'set-upd-1',
+            provider: 'twilio',
+            speakingSpeed: 1.0,
+            workingHoursStart: '09:00',
+            workingHoursEnd: '21:00',
+            timezone: 'Asia/Kolkata',
+            extraConfig: {
+              personaMode: 'jarvis_bde',
+              customNote: 'keep-me',
+            },
+          },
+        ]);
+        const svc = new VoiceCallingService(
+          createMockRepo() as never,
+          createMockRepo() as never,
+          settingsRepo as never,
+          createMockRepo() as never,
+          createMockRepo() as never,
+          new BolnaVoiceProvider(),
+          new TwilioVoiceProvider(),
+          new PlivoVoiceProvider(),
+          aiEngine,
+          { list: jest.fn(), findById: jest.fn(), update: jest.fn(), create: jest.fn() } as never,
+          { create: jest.fn() } as never,
+          mockPackagesService as never,
+        );
+
+        await expect(
+          svc.updateSettings({ extraConfig: { sarvamModel: 'bulbul:v99' } }),
+        ).rejects.toThrow('Unsupported Sarvam TTS model');
+
+        await expect(
+          svc.updateSettings({ extraConfig: { sarvamModel: 'bulbul:v4-flash', sarvamSpeaker: 'priya' } }),
+        ).rejects.toThrow('legacy Bulbul V3 voice ID');
+
+        await expect(
+          svc.updateSettings({ extraConfig: { sarvamModel: 'bulbul:v4-flash', sarvamSpeaker: 'simran_gu_conversational' } }),
+        ).rejects.toThrow('Gujarati V4 voice not yet verified. Please use Bulbul V3 + Priya.');
+
+        const updatedV4 = await svc.updateSettings({
+          extraConfig: { sarvamModel: 'bulbul:v4-flash', sarvamSpeaker: 'kavya_hi_conversational' },
+        });
+        expect(updatedV4.extraConfig).toMatchObject({
+          personaMode: 'jarvis_bde',
+          customNote: 'keep-me',
+          sarvamModel: 'bulbul:v4-flash',
+          sarvamSpeaker: 'kavya_hi_conversational',
+        });
+      } finally {
+        global.fetch = origFetch;
+        logSpy.mockRestore();
+        if (prevKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevKey;
+        if (prevBase === undefined) delete process.env.PUBLIC_BASE_URL;
+        else process.env.PUBLIC_BASE_URL = prevBase;
+      }
+    });
+  });
 });

@@ -139,9 +139,17 @@ export const VoiceCalling: React.FC = () => {
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
       body: JSON.stringify(settings),
     });
+    const data = await res.json().catch(() => ({}));
     if (res.ok) {
+      if (data && typeof data === 'object' && 'agentName' in data) {
+        setSettings(data as VoiceSettingsData);
+      }
       setStatusMsg('AI Voice Agent settings saved.');
+      return;
     }
+    const errMsg = data?.error || data?.message || 'Failed to save AI Voice Agent settings.';
+    setStatusMsg(errMsg);
+    throw new Error(errMsg);
   };
 
   const liveCalls = calls.filter((c) => c.status === 'in_progress' || c.status === 'ringing' || c.status === 'initiated');

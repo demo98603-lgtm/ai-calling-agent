@@ -10,40 +10,59 @@ import type { VoiceProvider } from './entities/voice-call.entity';
 import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
 import { VoiceCampaign } from './entities/voice-campaign.entity';
 import { GeminiService } from '../ai/services/gemini.service';
+import {
+  DEFAULT_SARVAM_MODEL,
+  DEFAULT_SARVAM_V3_SPEAKER,
+  DEFAULT_SARVAM_V4_SPEAKER,
+  GUJARATI_V4_UNVERIFIED_MESSAGE,
+  VALID_SARVAM_MODELS,
+  VALID_SARVAM_SPEAKERS,
+  VERIFIED_SARVAM_V4_PERSONAS,
+  VERIFIED_SARVAM_V4_SPEAKER_IDS,
+  buildSarvamStaticCacheKey,
+  buildSarvamTtsRequestBody,
+  extractSarvamAvailableSpeakers,
+  parseSarvamErrorResponse,
+  parseSarvamModel,
+  redactSarvamSecrets,
+  resolveSarvamModel,
+  resolveSarvamSpeaker,
+  resolveSarvamSpeakerForModel,
+  validateV4PersonaId,
+  type SarvamTtsModel,
+  type SupportedSarvamLanguageCode,
+} from './sarvam-tts.config';
 
-export const VALID_SARVAM_SPEAKERS = new Set([
-  'priya',
-  'anushka',
-  'manisha',
-  'vidya',
-  'arya',
-  'karun',
-  'hitesh',
-  'aditya',
-  'ritu',
-  'neha',
-  'pooja',
-  'rahul',
-  'rohan',
-  'abhilash',
-]);
-
-export function resolveSarvamSpeaker(raw?: string | null, envSpeaker?: string | null): string {
-  for (const cand of [raw, envSpeaker]) {
-    const clean = String(cand || '').trim().toLowerCase();
-    if (clean && VALID_SARVAM_SPEAKERS.has(clean)) {
-      return clean;
-    }
-  }
-  return 'priya';
-}
+export {
+  DEFAULT_SARVAM_MODEL,
+  DEFAULT_SARVAM_V3_SPEAKER,
+  DEFAULT_SARVAM_V4_SPEAKER,
+  GUJARATI_V4_UNVERIFIED_MESSAGE,
+  VALID_SARVAM_MODELS,
+  VALID_SARVAM_SPEAKERS,
+  VERIFIED_SARVAM_V4_PERSONAS,
+  VERIFIED_SARVAM_V4_SPEAKER_IDS,
+  buildSarvamStaticCacheKey,
+  buildSarvamTtsRequestBody,
+  extractSarvamAvailableSpeakers,
+  parseSarvamErrorResponse,
+  parseSarvamModel,
+  redactSarvamSecrets,
+  resolveSarvamModel,
+  resolveSarvamSpeaker,
+  resolveSarvamSpeakerForModel,
+  validateV4PersonaId,
+};
 
 @ApiTags('Voice Calling')
 @Controller('voice')
 export class VoiceCallingController {
   private readonly ttsCache = new Map<string, Buffer>();
   private readonly staticPromptIds = new Map<string, string>();
-  private readonly recentTwimlCache = new Map<string, { twiml: string; expiresAt: number }>();
+  private readonly recentTwimlCache = new Map<
+    string,
+    { twiml: string; expiresAt: number; model: string; speaker: string; language: string; shouldHangup: boolean }
+  >();
 
   constructor(
     private readonly voiceService: VoiceCallingService,
@@ -53,11 +72,13 @@ export class VoiceCallingController {
   private async synthesizeSarvamTts(opts: {
     text: string;
     sarvamKey: string;
-    languageCode: string;
+    model: SarvamTtsModel;
+    languageCode: SupportedSarvamLanguageCode;
     speaker: string;
     pace: number;
     baseUrl: string;
     staticKey?: string;
+    sampleRate?: 8000 | 16000 | 22050 | 24000;
   }): Promise<{ playUrl: string | null; ttsMs: number; retryCount: number; fallbackReason?: string }> {
     if (opts.staticKey) {
       const cachedId = this.staticPromptIds.get(opts.staticKey);
@@ -66,22 +87,28 @@ export class VoiceCallingController {
       }
     }
 
+    const requestBody = buildSarvamTtsRequestBody({
+      model: opts.model,
+      speaker: opts.speaker,
+      languageCode: opts.languageCode,
+      text: opts.text,
+      pace: opts.pace,
+      sampleRate: opts.sampleRate ?? 8000,
+      outputAudioCodec: 'wav',
+      maxChars: 500,
+    });
+
     const start = performance.now();
     let lastErr = '';
+    let attemptsMade = 0;
     for (let attempt = 0; attempt < 2; attempt++) {
+      attemptsMade = attempt;
       try {
         const ttsRes = await fetch('https://api.sarvam.ai/text-to-speech', {
           method: 'POST',
           headers: { 'api-subscription-key': opts.sarvamKey, 'Content-Type': 'application/json' },
           signal: AbortSignal.timeout(4500),
-          body: JSON.stringify({
-            inputs: [opts.text.slice(0, 500)],
-            target_language_code: opts.languageCode,
-            speaker: opts.speaker,
-            pace: opts.pace,
-            speech_sample_rate: 8000,
-            model: 'bulbul:v3',
-          }),
+          body: JSON.stringify(requestBody),
         });
         if (ttsRes.ok) {
           const data = (await ttsRes.json()) as { audios?: string[] };
@@ -103,6 +130,9 @@ export class VoiceCallingController {
           lastErr = 'sarvam_empty_audio';
         } else {
           lastErr = `sarvam_http_${ttsRes.status}`;
+          if (ttsRes.status >= 400 && ttsRes.status < 500 && ttsRes.status !== 429) {
+            break;
+          }
         }
       } catch (err) {
         lastErr = (err as Error).name === 'TimeoutError' ? 'sarvam_timeout' : 'sarvam_network_error';
@@ -111,7 +141,7 @@ export class VoiceCallingController {
     return {
       playUrl: null,
       ttsMs: Math.round((performance.now() - start) * 100) / 100,
-      retryCount: 1,
+      retryCount: attemptsMade,
       fallbackReason: lastErr || 'sarvam_failed',
     };
   }
@@ -379,43 +409,96 @@ export class VoiceCallingController {
 
   @Post('settings/test-sarvam')
   @RequireRole(ApiKeyRole.OPERATOR)
-  async testSarvam(@Body() body: { text: string; language?: string; speaker?: string; pace?: number }) {
+  async testSarvam(
+    @Body() body: { text: string; language?: string; model?: string; speaker?: string; pace?: number },
+  ) {
+    const settings = await this.voiceService?.getOrCreateSettings?.().catch(() => null);
+    const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
+    const rawModel = body.model !== undefined ? body.model : extra.sarvamModel;
+    const model = resolveSarvamModel(rawModel, { strict: true });
+
+    const langMap: Record<string, SupportedSarvamLanguageCode> = { gu: 'gu-IN', hi: 'hi-IN', en: 'en-IN' };
+    const targetLang: SupportedSarvamLanguageCode = langMap[body.language || 'en'] || 'en-IN';
+    const rawSpeaker = body.speaker !== undefined ? body.speaker : (extra.sarvamSpeaker as string | undefined);
+    const speakerRes = resolveSarvamSpeakerForModel({
+      model,
+      rawSpeaker,
+      envSpeaker: model === 'bulbul:v3' ? process.env.SARVAM_SPEAKER : undefined,
+      targetLanguageCode: targetLang,
+      strict: true,
+      enforceLanguageCompatibility: model === 'bulbul:v4-flash',
+    });
+
     const apiKey = process.env.SARVAM_API_KEY;
     if (!apiKey) {
-      return { ok: false, error: 'SARVAM_API_KEY is not configured on the server.' };
+      return {
+        ok: false,
+        model,
+        speaker: speakerRes.speaker,
+        verified: speakerRes.verified,
+        error: 'SARVAM_API_KEY is not configured on the server.',
+      };
     }
+
+    const pace = Math.min(2.0, Math.max(0.5, Number(body.pace ?? settings?.speakingSpeed ?? 1.0) || 1.0));
+    const defaultText =
+      targetLang === 'hi-IN'
+        ? 'नमस्ते! मैं जैनम टूर्स एंड ट्रैवल्स की ओर से बात कर रही हूँ।'
+        : targetLang === 'gu-IN'
+          ? 'નમસ્તે! હું જૈનમ ટુર્સ એન્ડ ટ્રાવેલ્સ તરફથી વાત કરી રહી છું.'
+          : 'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?';
+
+    const requestBody = buildSarvamTtsRequestBody({
+      model,
+      speaker: speakerRes.speaker,
+      languageCode: targetLang,
+      text: body.text || defaultText,
+      pace,
+      sampleRate: 22050,
+      outputAudioCodec: 'wav',
+      maxChars: 2500,
+    });
+
     try {
-      const settings = await this.voiceService?.getOrCreateSettings?.().catch(() => null);
-      const extra = (settings?.extraConfig || {}) as Record<string, unknown>;
-      const speaker = resolveSarvamSpeaker(
-        (body.speaker && body.speaker.trim()) || (extra.sarvamSpeaker as string),
-        process.env.SARVAM_SPEAKER,
-      );
-      const pace = Math.min(2.0, Math.max(0.5, Number(body.pace ?? settings?.speakingSpeed ?? 1.0) || 1.0));
-      const langMap: Record<string, string> = { gu: 'gu-IN', hi: 'hi-IN', en: 'en-IN' };
-      const targetLang = langMap[body.language || 'en'] || 'en-IN';
       const res = await fetch('https://api.sarvam.ai/text-to-speech', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'api-subscription-key': apiKey,
         },
-        body: JSON.stringify({
-          inputs: [body.text || 'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?'],
-          target_language_code: targetLang,
-          speaker,
-          pace,
-          model: 'bulbul:v3',
-        }),
+        body: JSON.stringify(requestBody),
       });
       if (!res.ok) {
-        const errText = await res.text();
-        return { ok: false, error: `Sarvam API error (${res.status}): ${errText.slice(0, 200)}` };
+        const rawErrBody = await res.text();
+        const parsedErr = parseSarvamErrorResponse(res.status, rawErrBody, [apiKey]);
+        return {
+          ok: false,
+          model,
+          speaker: speakerRes.speaker,
+          verified: speakerRes.verified,
+          error: parsedErr.userMessage,
+          errorCode: parsedErr.code,
+          availableSpeakers: parsedErr.availableSpeakers,
+        };
       }
       const data = (await res.json()) as { audios?: string[] };
-      return { ok: true, audioBase64: data.audios?.[0] || null, language: targetLang, speaker, pace };
+      return {
+        ok: true,
+        audioBase64: data.audios?.[0] || null,
+        language: targetLang,
+        model,
+        speaker: speakerRes.speaker,
+        verified: speakerRes.verified,
+        compatibleLanguages: speakerRes.compatibleLanguages,
+        pace,
+      };
     } catch (err) {
-      return { ok: false, error: (err as Error).message };
+      return {
+        ok: false,
+        model,
+        speaker: speakerRes.speaker,
+        error: redactSarvamSecrets((err as Error).message, [apiKey]),
+      };
     }
   }
 
@@ -507,7 +590,7 @@ export class VoiceCallingController {
         if (cached && cached.expiresAt > Date.now()) {
           const onsetMs = Math.round((performance.now() - turnMonoStart) * 100) / 100;
           console.log(
-            `[VoiceLatency] ${JSON.stringify({
+            `${`[VoiceLatency] ${JSON.stringify({
               event: 'VoiceLatency',
               callSid,
               turnNumber: 0,
@@ -521,14 +604,15 @@ export class VoiceCallingController {
               audioReadyTimestamp: Date.now(),
               totalResponseOnsetMs: onsetMs,
               provider: 'twilio',
-              model: 'bulbul:v3',
-              speaker: 'cached',
-              language: 'cached',
+              model: cached.model,
+              speaker: cached.speaker,
+              language: cached.language,
               retryCount: 0,
+              shouldHangup: cached.shouldHangup,
               deduplicated: true,
               mode: 'twilio_gather_http',
               source: metricSource,
-            })}`,
+            })}`}`,
           );
           return res.status(200).type('text/xml').send(cached.twiml);
         }
@@ -536,7 +620,16 @@ export class VoiceCallingController {
 
       const settings = await this.voiceService.getOrCreateSettings();
       const extra = (settings.extraConfig || {}) as Record<string, any>;
-      const sarvamSpeaker = resolveSarvamSpeaker(extra.sarvamSpeaker as string, process.env.SARVAM_SPEAKER);
+      const modelCheck = parseSarvamModel(extra.sarvamModel);
+      const sarvamModel = modelCheck.model;
+      const speakerCheck = resolveSarvamSpeakerForModel({
+        model: sarvamModel,
+        rawSpeaker: extra.sarvamSpeaker as string | undefined,
+        envSpeaker: sarvamModel === 'bulbul:v3' ? process.env.SARVAM_SPEAKER : undefined,
+        strict: false,
+        enforceLanguageCompatibility: false,
+      });
+      const sarvamSpeaker = speakerCheck.speaker;
       const pace = Math.min(2.0, Math.max(0.5, Number(settings.speakingSpeed ?? 1.0) || 1.0));
       const isJarvis =
         extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings.agentName || '');
@@ -576,7 +669,8 @@ export class VoiceCallingController {
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
       const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
       const sarvamKey = process.env.SARVAM_API_KEY;
-      const sarvamLang = gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
+      const sarvamLang: SupportedSarvamLanguageCode =
+        gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
 
       let speakTag = '';
       let silenceTag = '';
@@ -598,7 +692,18 @@ export class VoiceCallingController {
             ? 'हेलो, क्या आप लाइन पर हैं? कृपया अपनी ट्रिप की जानकारी बताइए।'
             : 'Hello, are you still there? Please let me know how I can help you plan your trip.';
 
-      const recoveryKey = `recovery:${sarvamSpeaker}:${sarvamLang}`;
+      const recoveryKey = buildSarvamStaticCacheKey({
+        model: sarvamModel,
+        speaker: sarvamSpeaker,
+        language: sarvamLang,
+        promptId: 'recovery',
+      });
+      const silenceKey = buildSarvamStaticCacheKey({
+        model: sarvamModel,
+        speaker: sarvamSpeaker,
+        language: sarvamLang,
+        promptId: isJarvis ? 'silence_bde' : 'silence_trv',
+      });
       const recoveryPrompt =
         gatherLang === 'gu-IN'
           ? 'કૃપા કરીને એક ક્ષણ રાહ જુઓ, ફરીથી જણાવશો?'
@@ -606,11 +711,18 @@ export class VoiceCallingController {
             ? 'माफ़ कीजिए, एक क्षण प्रतीक्षा करें, कृपया फिर से बताइए?'
             : 'Please excuse me for a moment, could you repeat that briefly?';
 
-      if (sarvamKey && baseUrl) {
+      if (!modelCheck.valid || speakerCheck.error) {
+        // Strict model/speaker rule: do NOT silently switch models or send incompatible speakers
+        ttsProvider = 'sarvam_unavailable';
+        fallbackReason = !modelCheck.valid ? 'invalid_sarvam_model' : 'incompatible_sarvam_speaker';
+        speakTag = '<Pause length="1"/>';
+        silenceTag = '<Pause length="1"/>';
+      } else if (sarvamKey && baseUrl) {
         ttsProvider = 'sarvam';
         const mainPromise = this.synthesizeSarvamTts({
           text: replyText,
           sarvamKey,
+          model: sarvamModel,
           languageCode: sarvamLang,
           speaker: sarvamSpeaker,
           pace,
@@ -626,18 +738,20 @@ export class VoiceCallingController {
           : this.synthesizeSarvamTts({
               text: silencePrompt,
               sarvamKey,
+              model: sarvamModel,
               languageCode: sarvamLang,
               speaker: sarvamSpeaker,
               pace,
               baseUrl,
-              staticKey: `silence:${sarvamSpeaker}:${sarvamLang}:${isJarvis ? 'bde' : 'trv'}`,
+              staticKey: silenceKey,
             });
-        // Pre-warm same-speaker recovery prompt for active language whenever non-hangup and not yet cached (runs in parallel with main TTS)
+        // Pre-warm same-model & same-speaker recovery prompt for active language whenever non-hangup and not yet cached (runs in parallel with main TTS)
         const warmRecoveryPromise =
           !shouldHangup && !this.staticPromptIds.has(recoveryKey)
             ? this.synthesizeSarvamTts({
                 text: recoveryPrompt,
                 sarvamKey,
+                model: sarvamModel,
                 languageCode: sarvamLang,
                 speaker: sarvamSpeaker,
                 pace,
@@ -691,7 +805,14 @@ export class VoiceCallingController {
 </Response>`;
 
       if (dedupKey) {
-        this.recentTwimlCache.set(dedupKey, { twiml, expiresAt: Date.now() + 10_000 });
+        this.recentTwimlCache.set(dedupKey, {
+          twiml,
+          expiresAt: Date.now() + 10_000,
+          model: sarvamModel,
+          speaker: sarvamSpeaker,
+          language: sarvamLang,
+          shouldHangup,
+        });
         setTimeout(() => this.recentTwimlCache.delete(dedupKey), 12_000).unref();
       }
 
@@ -707,7 +828,7 @@ export class VoiceCallingController {
         audioDeliveryMs,
         totalResponseOnsetMs: audioDeliveryMs,
         provider: ttsProvider,
-        model: ttsProvider === 'sarvam' ? 'bulbul:v3' : undefined,
+        model: sarvamModel,
         speaker: sarvamSpeaker,
         language: sarvamLang,
         retryCount,

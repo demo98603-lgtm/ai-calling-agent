@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertCircle,
   Bot,
+  CheckCircle2,
   Clock,
   Cpu,
   Globe,
@@ -76,6 +78,54 @@ const SECTIONS: Array<{ key: SectionKey; label: string; icon: React.ReactNode }>
   { key: 'playground', label: 'Test AI Agent', icon: <Play size={15} /> },
 ];
 
+type SarvamTtsModel = 'bulbul:v3' | 'bulbul:v4-flash';
+
+const SARVAM_MODELS: Array<{ id: SarvamTtsModel; label: string; badge: string }> = [
+  { id: 'bulbul:v3', label: 'Bulbul V3 — Stable Default (Priya)', badge: 'Stable Default' },
+  { id: 'bulbul:v4-flash', label: 'Bulbul V4 Flash — Experimental (Hindi / English Only)', badge: 'Experimental' },
+];
+
+const SARVAM_V3_VOICES = [
+  { id: 'priya', label: 'Priya (Female, BDE / Natural — Recommended for Gujarati)' },
+  { id: 'ritu', label: 'Ritu (Female, Expressive)' },
+  { id: 'neha', label: 'Neha (Female, Friendly)' },
+  { id: 'pooja', label: 'Pooja (Female, Soft)' },
+  { id: 'anushka', label: 'Anushka (Female, Warm)' },
+  { id: 'manisha', label: 'Manisha (Female, Calm)' },
+  { id: 'vidya', label: 'Vidya (Female, Clear)' },
+  { id: 'aditya', label: 'Aditya (Male, Conversational)' },
+  { id: 'rahul', label: 'Rahul (Male, Friendly)' },
+  { id: 'rohan', label: 'Rohan (Male, Natural)' },
+  { id: 'abhilash', label: 'Abhilash (Male, Professional)' },
+  { id: 'karun', label: 'Karun (Male, Warm)' },
+  { id: 'hitesh', label: 'Hitesh (Male, Clear)' },
+  { id: 'arya', label: 'Arya (Neutral)' },
+];
+
+export const SARVAM_V4_VERIFIED_PRESETS: Array<{
+  id: string;
+  label: string;
+  lang: 'hi' | 'en';
+  compatLabel: string;
+}> = [
+  {
+    id: 'simran_en_customer',
+    label: 'Simran (English — Live Verified)',
+    lang: 'en',
+    compatLabel: 'English (en-IN)',
+  },
+  {
+    id: 'kavya_hi_conversational',
+    label: 'Kavya (Hindi — Live Verified)',
+    lang: 'hi',
+    compatLabel: 'Hindi (hi-IN)',
+  },
+];
+
+export const GUJARATI_V4_UNVERIFIED_NOTICE = 'Gujarati V4 voice not yet verified. Please use Bulbul V3 + Priya.';
+
+const V4_PERSONA_FORMAT_RE = /^[a-z][a-z0-9]{1,29}_(gu|hi|en|enhi)_[a-z][a-z0-9]{1,29}$/i;
+
 export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
   settings,
   onChange,
@@ -87,37 +137,77 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
   const [saving, setSaving] = useState(false);
   const [greetLang, setGreetLang] = useState<'gu' | 'hi' | 'en'>('gu');
 
-  // Playground state
+  // Playground & preview state
   const [testLang, setTestLang] = useState<'gu' | 'hi' | 'en'>('en');
   const [testInput, setTestInput] = useState('');
   const [testReply, setTestReply] = useState('');
   const [testLoading, setTestLoading] = useState(false);
   const [voiceLoading, setVoiceLoading] = useState(false);
+  const [customV4Mode, setCustomV4Mode] = useState(false);
+  const [voiceBanner, setVoiceBanner] = useState<{
+    type: 'success' | 'error';
+    text: string;
+    availableSpeakers?: string[];
+  } | null>(null);
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
 
-  const SARVAM_VOICES = [
-    { id: 'priya', label: 'Priya (Female, BDE / Natural)' },
-    { id: 'ritu', label: 'Ritu (Female, Expressive)' },
-    { id: 'neha', label: 'Neha (Female, Friendly)' },
-    { id: 'pooja', label: 'Pooja (Female, Soft)' },
-    { id: 'anushka', label: 'Anushka (Female, Warm)' },
-    { id: 'manisha', label: 'Manisha (Female, Calm)' },
-    { id: 'vidya', label: 'Vidya (Female, Clear)' },
-    { id: 'aditya', label: 'Aditya (Male, Conversational)' },
-    { id: 'rahul', label: 'Rahul (Male, Friendly)' },
-    { id: 'rohan', label: 'Rohan (Male, Natural)' },
-    { id: 'abhilash', label: 'Abhilash (Male, Professional)' },
-    { id: 'karun', label: 'Karun (Male, Warm)' },
-    { id: 'hitesh', label: 'Hitesh (Male, Clear)' },
-    { id: 'arya', label: 'Arya (Neutral)' },
-  ];
-
   const extra = (settings.extraConfig || {}) as Record<string, any>;
+  const activeModel: SarvamTtsModel = extra.sarvamModel === 'bulbul:v4-flash' ? 'bulbul:v4-flash' : 'bulbul:v3';
+  const v3VoiceSet = new Set(SARVAM_V3_VOICES.map((v) => v.id));
+  const v4PresetSet = new Set(SARVAM_V4_VERIFIED_PRESETS.map((p) => p.id));
+  const hasVerifiedGujaratiV4 = SARVAM_V4_VERIFIED_PRESETS.some((p) => p.compatLabel.includes('gu-IN'));
+  const rawSpeaker = String(extra.sarvamSpeaker || '').trim();
+  const isCustomV4Selected =
+    activeModel === 'bulbul:v4-flash' && (customV4Mode || (Boolean(rawSpeaker) && !v4PresetSet.has(rawSpeaker.toLowerCase())));
+  const activeSpeaker =
+    activeModel === 'bulbul:v4-flash'
+      ? isCustomV4Selected
+        ? rawSpeaker.toLowerCase()
+        : v3VoiceSet.has(rawSpeaker.toLowerCase()) || !rawSpeaker || !v4PresetSet.has(rawSpeaker.toLowerCase())
+          ? 'simran_en_customer'
+          : rawSpeaker.toLowerCase()
+      : v3VoiceSet.has(rawSpeaker.toLowerCase())
+        ? rawSpeaker.toLowerCase()
+        : 'priya';
+
+  const activeV4Preset = SARVAM_V4_VERIFIED_PRESETS.find((p) => p.id === activeSpeaker);
+
   const setExtra = (patch: Record<string, unknown>) => {
     onChange({
       ...settings,
       extraConfig: { ...extra, ...patch },
     });
+  };
+
+  const handleModelChange = (nextModel: SarvamTtsModel) => {
+    setVoiceBanner(null);
+    if (nextModel === 'bulbul:v4-flash') {
+      setCustomV4Mode(false);
+      setExtra({
+        sarvamModel: 'bulbul:v4-flash',
+        sarvamSpeaker: 'simran_en_customer',
+      });
+      setTestLang('en');
+    } else {
+      setCustomV4Mode(false);
+      setExtra({
+        sarvamModel: 'bulbul:v3',
+        sarvamSpeaker: v3VoiceSet.has(rawSpeaker.toLowerCase()) ? rawSpeaker.toLowerCase() : 'priya',
+      });
+    }
+  };
+
+  const getLanguageCompatText = (speakerId: string): string => {
+    const preset = SARVAM_V4_VERIFIED_PRESETS.find((p) => p.id === speakerId);
+    if (preset) return `Compatible & Live Verified: ${preset.compatLabel}`;
+    const m = speakerId.match(/^[a-z0-9]+_([a-z]+)_[a-z0-9]+$/i);
+    if (!m) return 'Expected persona format: <name>_<language>_<style> (example: kavya_hi_conversational)';
+    const tag = m[1].toLowerCase();
+    if (tag === 'gu') return GUJARATI_V4_UNVERIFIED_NOTICE;
+    if (tag === 'hi') return 'Compatible: Hindi (hi-IN) · Custom persona (must be verified via Test Voice)';
+    if (tag === 'en') return 'Compatible: Indian English (en-IN) · Custom persona (must be verified via Test Voice)';
+    if (tag === 'enhi') return 'Compatible: English (en-IN) & Hindi (hi-IN) · Custom persona (must be verified via Test Voice)';
+    return `Language tag "_${tag}_" is not in supported agent languages (gu, hi, en, enhi).`;
   };
 
   useEffect(() => {
@@ -132,8 +222,18 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
   const handleSaveClick = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
+    setVoiceBanner(null);
     try {
       await onSave(e);
+      setVoiceBanner({
+        type: 'success',
+        text: `Settings saved (${activeModel} · ${activeSpeaker}).`,
+      });
+    } catch (err) {
+      setVoiceBanner({
+        type: 'error',
+        text: (err as Error).message || 'Failed to save AI Voice Agent settings.',
+      });
     } finally {
       setSaving(false);
     }
@@ -171,24 +271,51 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
 
   const handleTestSarvam = async (textToSpeak: string) => {
     setVoiceLoading(true);
-    const chosenSpeaker = (extra.sarvamSpeaker as string) || 'priya';
+    setVoiceBanner(null);
+    const chosenModel = activeModel;
+    const chosenSpeaker = activeSpeaker;
     const chosenPace = settings.speakingSpeed || 1.0;
+
+    if (chosenModel === 'bulbul:v4-flash' && testLang === 'gu' && !hasVerifiedGujaratiV4) {
+      setVoiceBanner({ type: 'error', text: GUJARATI_V4_UNVERIFIED_NOTICE });
+      onStatusMessage(GUJARATI_V4_UNVERIFIED_NOTICE);
+      setVoiceLoading(false);
+      return;
+    }
+
+    if (chosenModel === 'bulbul:v4-flash' && (!chosenSpeaker || !V4_PERSONA_FORMAT_RE.test(chosenSpeaker))) {
+      const msg = !chosenSpeaker
+        ? 'Enter a Bulbul V4 Flash persona ID (<name>_<language>_<style>) or select a verified preset.'
+        : 'Invalid Bulbul V4 Flash persona ID. Use <name>_<language>_<style> format (e.g. kavya_hi_conversational or simran_en_customer).';
+      setVoiceBanner({ type: 'error', text: msg });
+      onStatusMessage(msg);
+      setVoiceLoading(false);
+      return;
+    }
+
+    const defaultSampleByLang: Record<'gu' | 'hi' | 'en', string> = {
+      gu: 'નમસ્તે! હું જૈનમ ટુર્સ એન્ડ ટ્રાવેલ્સ તરફથી વાત કરી રહી છું. તમને કયા ટુર પેકેજમાં રસ છે?',
+      hi: 'नमस्ते! मैं जैनम टूर्स एंड ट्रैवल्स की ओर से बात कर रही हूँ। आप किस यात्रा पैकेज के बारे में जानना चाहते हैं?',
+      en:
+        settings.greetingMessage ||
+        'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
+    };
+
     try {
       const res = await fetch('/api/voice/settings/test-sarvam', {
         method: 'POST',
         credentials: 'include',
         headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
         body: JSON.stringify({
-          text:
-            textToSpeak ||
-            'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
+          text: textToSpeak || defaultSampleByLang[testLang],
           language: testLang,
+          model: chosenModel,
           speaker: chosenSpeaker,
           pace: chosenPace,
         }),
       });
-      const data = await res.json();
-      if (data.ok && data.audioBase64) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.audioBase64) {
         if (audioRef.current) {
           audioRef.current.pause();
           audioRef.current = null;
@@ -196,12 +323,19 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
         const audio = new Audio(`data:audio/wav;base64,${data.audioBase64}`);
         audioRef.current = audio;
         await audio.play();
-        onStatusMessage(`Playing Sarvam voice: ${data.speaker || chosenSpeaker} (${chosenPace.toFixed(1)}x).`);
+        const msg = `Playing ${data.model || chosenModel} · ${data.speaker || chosenSpeaker} (${data.language || testLang}, ${chosenPace.toFixed(1)}x).`;
+        setVoiceBanner({ type: 'success', text: msg });
+        onStatusMessage(msg);
       } else {
-        onStatusMessage(data.error || 'Sarvam AI voice test failed.');
+        const errMsg = data?.error || data?.message || 'Sarvam AI voice test failed.';
+        const speakers = Array.isArray(data?.availableSpeakers) ? (data.availableSpeakers as string[]) : undefined;
+        setVoiceBanner({ type: 'error', text: errMsg, availableSpeakers: speakers });
+        onStatusMessage(errMsg);
       }
     } catch (err) {
-      onStatusMessage((err as Error).message);
+      const errMsg = (err as Error).message || 'Sarvam AI voice test failed.';
+      setVoiceBanner({ type: 'error', text: errMsg });
+      onStatusMessage(errMsg);
     } finally {
       setVoiceLoading(false);
     }
@@ -256,6 +390,8 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
             type="button"
             onClick={() => {
               if (window.confirm('Reset settings to approved defaults?')) {
+                setCustomV4Mode(false);
+                setVoiceBanner(null);
                 onChange({
                   ...settings,
                   agentName: 'Aarav - Jainam Travel Assistant',
@@ -266,6 +402,11 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                   maxCallDurationSeconds: 900,
                   dndCheckEnabled: true,
                   recordingConsentRequired: true,
+                  extraConfig: {
+                    ...extra,
+                    sarvamModel: 'bulbul:v3',
+                    sarvamSpeaker: 'priya',
+                  },
                 });
                 onStatusMessage('Reset to defaults (click Save Changes to persist).');
               }
@@ -378,6 +519,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                       extraConfig: {
                         ...extra,
                         personaMode: 'jarvis_bde',
+                        sarvamModel: 'bulbul:v3',
                         sarvamSpeaker: 'priya',
                         personality: 'Professional',
                         communicationStyle: 'Warm and Friendly',
@@ -494,22 +636,70 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
 
           {section === 'voice' && (
             <>
-              <h3 style={{ margin: 0, fontSize: 16, color: '#0f172a' }}>Voice &amp; Language Settings</h3>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                <h3 style={{ margin: 0, fontSize: 16, color: '#0f172a' }}>Voice &amp; Language Settings</h3>
+                <span
+                  style={{
+                    fontSize: 12,
+                    fontWeight: 600,
+                    padding: '4px 10px',
+                    borderRadius: 999,
+                    background: activeModel === 'bulbul:v4-flash' ? '#fef3c7' : '#eff6ff',
+                    color: activeModel === 'bulbul:v4-flash' ? '#92400e' : '#1d4ed8',
+                    border: `1px solid ${activeModel === 'bulbul:v4-flash' ? '#fde68a' : '#bfdbfe'}`,
+                  }}
+                >
+                  Active ({activeModel === 'bulbul:v4-flash' ? 'Experimental' : 'Stable Default'}): {activeModel} ·{' '}
+                  {activeSpeaker || 'custom'}
+                </span>
+              </div>
+
+              {voiceBanner && (
+                <div
+                  style={{
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    fontSize: 13,
+                    background: voiceBanner.type === 'success' ? '#ecfdf5' : '#fef2f2',
+                    color: voiceBanner.type === 'success' ? '#065f46' : '#991b1b',
+                    border: `1px solid ${voiceBanner.type === 'success' ? '#a7f3d0' : '#fecaca'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    {voiceBanner.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+                    <span>{voiceBanner.text}</span>
+                  </div>
+                  {voiceBanner.availableSpeakers && voiceBanner.availableSpeakers.length > 0 && (
+                    <div style={{ fontSize: 12, color: '#7f1d1d', wordBreak: 'break-word' }}>
+                      <strong>Provider speakers:</strong> {voiceBanner.availableSpeakers.slice(0, 20).join(', ')}
+                      {voiceBanner.availableSpeakers.length > 20
+                        ? ` (+${voiceBanner.availableSpeakers.length - 20} more)`
+                        : ''}
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <label style={{ fontSize: 13, fontWeight: 600 }}>
-                  Sarvam AI Speaker
+                  Sarvam TTS Model
                   <select
-                    value={(extra.sarvamSpeaker as string) || 'priya'}
-                    onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
+                    aria-label="Sarvam TTS Model"
+                    value={activeModel}
+                    onChange={(e) => handleModelChange(e.target.value as SarvamTtsModel)}
                     style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
                   >
-                    {SARVAM_VOICES.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.label}
+                    {SARVAM_MODELS.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.label}
                       </option>
                     ))}
                   </select>
                 </label>
+
                 <label style={{ fontSize: 13, fontWeight: 600 }}>
                   Speaking Speed ({settings.speakingSpeed.toFixed(1)}x)
                   <input
@@ -523,32 +713,179 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                   />
                 </label>
               </div>
-              <button
-                type="button"
-                onClick={() =>
-                  void handleTestSarvam(
-                    settings.greetingMessage ||
-                      'Hi, I am Priya calling on behalf of Jarvis Technolabs. Is this the right time to talk?',
-                  )
-                }
-                disabled={voiceLoading}
-                style={{
-                  width: 'fit-content',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 6,
-                  padding: '8px 14px',
-                  borderRadius: 8,
-                  border: '1px solid #cbd5e1',
-                  background: '#f8fafc',
-                  fontSize: 13,
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                }}
-              >
-                <Volume2 size={14} />
-                {voiceLoading ? 'Generating...' : 'Test Sarvam Voice'}
-              </button>
+
+              {activeModel === 'bulbul:v3' ? (
+                <label style={{ fontSize: 13, fontWeight: 600 }}>
+                  Sarvam V3 Speaker (Verified Catalog)
+                  <select
+                    aria-label="Sarvam V3 Speaker"
+                    value={activeSpeaker}
+                    onChange={(e) => {
+                      setVoiceBanner(null);
+                      setExtra({ sarvamSpeaker: e.target.value });
+                    }}
+                    style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
+                  >
+                    {SARVAM_V3_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : (
+                <div style={{ display: 'grid', gap: 10 }}>
+                  <label style={{ fontSize: 13, fontWeight: 600 }}>
+                    Sarvam V4 Flash Persona (Verified Only)
+                    <select
+                      aria-label="Sarvam V4 Flash Persona"
+                      value={isCustomV4Selected ? '__custom__' : activeSpeaker}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setVoiceBanner(null);
+                        if (val === '__custom__') {
+                          setCustomV4Mode(true);
+                          if (v4PresetSet.has(activeSpeaker)) {
+                            setExtra({ sarvamSpeaker: '' });
+                          }
+                        } else {
+                          setCustomV4Mode(false);
+                          setExtra({ sarvamSpeaker: val });
+                          const preset = SARVAM_V4_VERIFIED_PRESETS.find((p) => p.id === val);
+                          if (preset) setTestLang(preset.lang);
+                        }
+                      }}
+                      style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
+                    >
+                      {SARVAM_V4_VERIFIED_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                      <option value="__custom__">Custom V4 Persona ID (Backend Validated)...</option>
+                    </select>
+                  </label>
+
+                  {isCustomV4Selected && (
+                    <label style={{ fontSize: 13, fontWeight: 600 }}>
+                      Custom V4 Persona ID (&lt;name&gt;_&lt;language&gt;_&lt;style&gt;)
+                      <input
+                        type="text"
+                        aria-label="Custom V4 Persona ID"
+                        placeholder="e.g. kavya_hi_conversational"
+                        value={String(extra.sarvamSpeaker ?? '')}
+                        onChange={(e) => {
+                          setVoiceBanner(null);
+                          setExtra({ sarvamSpeaker: e.target.value.trim().toLowerCase() });
+                        }}
+                        style={{
+                          width: '100%',
+                          padding: 8,
+                          marginTop: 4,
+                          borderRadius: 6,
+                          border: `1px solid ${
+                            !activeSpeaker || V4_PERSONA_FORMAT_RE.test(activeSpeaker) ? '#cbd5e1' : '#f87171'
+                          }`,
+                          boxSizing: 'border-box',
+                        }}
+                      />
+                    </label>
+                  )}
+
+                  <div
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: 8,
+                      background: '#fffbeb',
+                      border: '1px solid #fde68a',
+                      fontSize: 12,
+                      color: '#78350f',
+                      lineHeight: 1.5,
+                      display: 'grid',
+                      gap: 4,
+                    }}
+                  >
+                    <div>
+                      <strong>Compatibility:</strong> {getLanguageCompatText(activeSpeaker)}
+                    </div>
+                    <div>
+                      <strong>Gujarati Status:</strong> {GUJARATI_V4_UNVERIFIED_NOTICE}
+                    </div>
+                    <div>
+                      Bulbul V4 Flash is <strong>Experimental</strong> and accepts only verified V4 persona IDs (legacy
+                      V3 names such as <code>priya</code> are rejected). Preview with <strong>Test Voice</strong> before
+                      saving.
+                    </div>
+                    {!hasVerifiedGujaratiV4 && (
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            handleModelChange('bulbul:v3');
+                            setTestLang('gu');
+                          }}
+                          style={{
+                            marginTop: 4,
+                            padding: '5px 10px',
+                            borderRadius: 6,
+                            border: '1px solid #d97706',
+                            background: '#fff',
+                            color: '#92400e',
+                            fontSize: 12,
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                          }}
+                        >
+                          Switch to Bulbul V3 + Priya for Gujarati
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
+                <select
+                  aria-label="Preview Language"
+                  value={testLang}
+                  onChange={(e) => setTestLang(e.target.value as 'gu' | 'hi' | 'en')}
+                  style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                >
+                  <option value="en">Preview: English (en-IN)</option>
+                  <option value="gu">
+                    {activeModel === 'bulbul:v4-flash' && !hasVerifiedGujaratiV4
+                      ? 'Preview: Gujarati (gu-IN — Unverified on V4; use V3 + Priya)'
+                      : 'Preview: Gujarati (gu-IN)'}
+                  </option>
+                  <option value="hi">Preview: Hindi (hi-IN)</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => void handleTestSarvam('')}
+                  disabled={voiceLoading}
+                  style={{
+                    width: 'fit-content',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '8px 14px',
+                    borderRadius: 8,
+                    border: '1px solid #cbd5e1',
+                    background: '#f8fafc',
+                    fontSize: 13,
+                    fontWeight: 600,
+                    cursor: voiceLoading ? 'not-allowed' : 'pointer',
+                  }}
+                >
+                  <Volume2 size={14} />
+                  {voiceLoading ? 'Generating Preview...' : 'Test Voice'}
+                </button>
+              </div>
+              {activeModel === 'bulbul:v4-flash' && activeV4Preset && (
+                <div style={{ fontSize: 12, color: '#64748b' }}>
+                  Recommended preview language for <strong>{activeV4Preset.id}</strong>: {activeV4Preset.compatLabel}
+                </div>
+              )}
             </>
           )}
 
@@ -749,16 +1086,54 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
                   <option value="hi">Hindi</option>
                 </select>
                 <select
-                  value={(extra.sarvamSpeaker as string) || 'priya'}
-                  onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
+                  aria-label="Playground Model"
+                  value={activeModel}
+                  onChange={(e) => handleModelChange(e.target.value as SarvamTtsModel)}
                   style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
                 >
-                  {SARVAM_VOICES.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.label}
+                  {SARVAM_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.id}
                     </option>
                   ))}
                 </select>
+                {activeModel === 'bulbul:v3' ? (
+                  <select
+                    aria-label="Playground V3 Speaker"
+                    value={activeSpeaker}
+                    onChange={(e) => setExtra({ sarvamSpeaker: e.target.value })}
+                    style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                  >
+                    {SARVAM_V3_VOICES.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <select
+                    aria-label="Playground V4 Persona"
+                    value={v4PresetSet.has(activeSpeaker) ? activeSpeaker : '__custom__'}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val !== '__custom__') {
+                        setExtra({ sarvamSpeaker: val });
+                        const preset = SARVAM_V4_VERIFIED_PRESETS.find((p) => p.id === val);
+                        if (preset) setTestLang(preset.lang);
+                      }
+                    }}
+                    style={{ padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 }}
+                  >
+                    {SARVAM_V4_VERIFIED_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                    {!v4PresetSet.has(activeSpeaker) && (
+                      <option value="__custom__">Custom: {activeSpeaker || '(none)'}</option>
+                    )}
+                  </select>
+                )}
                 {((extra.personaMode as string) === 'travel'
                   ? ['Dubai 5 days', 'We are 4 people', 'Budget is 50,000', 'Talk to human']
                   : [

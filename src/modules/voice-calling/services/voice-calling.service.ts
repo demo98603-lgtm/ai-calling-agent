@@ -19,6 +19,7 @@ import { TravelPackagesService } from '../../crm/services/travel-packages.servic
 import { WhatsAppCloudService } from '../../crm/services/whatsapp-cloud.service';
 import { CrmContact } from '../../crm/entities/crm-contact.entity';
 import { createLogger } from '../../../common/services/logger.service';
+import { resolveSarvamModel, resolveSarvamSpeakerForModel } from '../sarvam-tts.config';
 
 const VALID_HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -178,7 +179,26 @@ export class VoiceCallingService {
 
   async updateSettings(patch: Partial<VoiceAgentSettings>): Promise<VoiceAgentSettings> {
     const settings = await this.getOrCreateSettings();
-    Object.assign(settings, patch);
+    const { extraConfig: patchExtra, ...restPatch } = patch;
+    if (patchExtra !== undefined) {
+      const mergedExtra: Record<string, unknown> = {
+        ...(settings.extraConfig || {}),
+        ...(patchExtra || {}),
+      };
+      const model = resolveSarvamModel(mergedExtra.sarvamModel, { strict: true });
+      const resolvedSpeaker = resolveSarvamSpeakerForModel({
+        model,
+        rawSpeaker: mergedExtra.sarvamSpeaker as string | undefined,
+        envSpeaker: process.env.SARVAM_SPEAKER,
+        strict: true,
+      });
+      mergedExtra.sarvamModel = model;
+      mergedExtra.sarvamSpeaker = resolvedSpeaker.speaker;
+      Object.assign(settings, restPatch);
+      settings.extraConfig = mergedExtra;
+    } else {
+      Object.assign(settings, restPatch);
+    }
     return this.settingsRepo.save(settings);
   }
 

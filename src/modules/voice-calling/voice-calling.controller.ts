@@ -568,7 +568,14 @@ export class VoiceCallingController {
       const speechEndTimestamp = Date.now();
       const callSid = String(body.CallSid || '');
       const speech = String(body.SpeechResult || '').trim();
-      const speechConfidence = Math.min(1, Math.max(0, Number(body.Confidence ?? 0.95) || 0.95));
+      const rawConfidence = body.Confidence;
+      const parsedConfidence =
+        rawConfidence !== undefined && rawConfidence !== null && String(rawConfidence).trim() !== ''
+          ? Number(rawConfidence)
+          : NaN;
+      const speechConfidence: number | null = Number.isFinite(parsedConfidence)
+        ? Math.min(1, Math.max(0, parsedConfidence))
+        : null;
       const twilioStatus = String(body.CallStatus || '').toLowerCase();
       const isStatusCallback = String(req?.query?.callback || '') === 'status';
       const metricSource: 'live_call' | 'test' =
@@ -641,6 +648,21 @@ export class VoiceCallingController {
       let geminiFirstTokenMs: number | null = null;
       let shouldHangup = false;
 
+      const existingCall =
+        !speech && callSid ? await this.voiceService.findCallByProviderCallId?.(callSid).catch(() => null) : null;
+      const initialCallLang = existingCall?.language || (extra.defaultLanguage as string | undefined);
+      if (!speech) {
+        if (initialCallLang === 'gu' || initialCallLang === 'gu-en') {
+          gatherLang = 'gu-IN';
+          if (greetingsMap.gu && !isJarvis) replyText = greetingsMap.gu;
+        } else if (initialCallLang === 'hi' || initialCallLang === 'hi-en') {
+          gatherLang = 'hi-IN';
+          if (greetingsMap.hi && !isJarvis) replyText = greetingsMap.hi;
+        } else if (initialCallLang === 'ar') {
+          gatherLang = 'ar-AE';
+        }
+      }
+
       if (speech && callSid) {
         const fromPhone = String(body.From || body.To || '');
         const call = await this.voiceService.handleInboundCall({
@@ -669,8 +691,13 @@ export class VoiceCallingController {
       const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
       const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
       const sarvamKey = process.env.SARVAM_API_KEY;
-      const sarvamLang: SupportedSarvamLanguageCode =
+      const silenceLang: SupportedSarvamLanguageCode =
         gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';
+      const sarvamLang: SupportedSarvamLanguageCode = /[\u0A80-\u0AFF]/.test(replyText || '')
+        ? 'gu-IN'
+        : /[\u0900-\u097F]/.test(replyText || '')
+          ? 'hi-IN'
+          : silenceLang;
 
       let speakTag = '';
       let silenceTag = '';
@@ -695,13 +722,13 @@ export class VoiceCallingController {
       const recoveryKey = buildSarvamStaticCacheKey({
         model: sarvamModel,
         speaker: sarvamSpeaker,
-        language: sarvamLang,
+        language: silenceLang,
         promptId: 'recovery',
       });
       const silenceKey = buildSarvamStaticCacheKey({
         model: sarvamModel,
         speaker: sarvamSpeaker,
-        language: sarvamLang,
+        language: silenceLang,
         promptId: isJarvis ? 'silence_bde' : 'silence_trv',
       });
       const recoveryPrompt =
@@ -739,7 +766,7 @@ export class VoiceCallingController {
               text: silencePrompt,
               sarvamKey,
               model: sarvamModel,
-              languageCode: sarvamLang,
+              languageCode: silenceLang,
               speaker: sarvamSpeaker,
               pace,
               baseUrl,
@@ -752,7 +779,7 @@ export class VoiceCallingController {
                 text: recoveryPrompt,
                 sarvamKey,
                 model: sarvamModel,
-                languageCode: sarvamLang,
+                languageCode: silenceLang,
                 speaker: sarvamSpeaker,
                 pace,
                 baseUrl,
@@ -789,6 +816,9 @@ export class VoiceCallingController {
         silenceTag = '<Pause length="1"/>';
       }
 
+      const gatherSpeechModel = gatherLang === 'gu-IN' ? 'default' : 'experimental_conversations';
+      const gatherHints =
+        '3 star, 4 star, 5 star, 7 star, seven star, saat star, hotel, Goa, Dubai, Rajkot, Ahmedabad, Surat, Mumbai, Manali, Kerala, adults, family, honeymoon, budget, lakh, callback';
       const twiml = shouldHangup
         ? `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -797,7 +827,7 @@ export class VoiceCallingController {
 </Response>`
         : `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-  <Gather input="speech" action="${actionUrl}" method="POST" timeout="8" speechTimeout="auto" speechModel="phone_call" enhanced="true" language="${gatherLang}">
+  <Gather input="speech" action="${actionUrl}" method="POST" timeout="8" speechTimeout="auto" speechModel="${gatherSpeechModel}" hints="${gatherHints}" language="${gatherLang}">
     ${speakTag}
   </Gather>
   ${silenceTag}
@@ -821,6 +851,7 @@ export class VoiceCallingController {
         callSid,
         turnNumber,
         sttDurationMs: 0,
+        sttSource: 'twilio_gather_webhook',
         geminiFirstTokenMs,
         geminiDurationMs: geminiMs,
         ttsFirstAudioMs,

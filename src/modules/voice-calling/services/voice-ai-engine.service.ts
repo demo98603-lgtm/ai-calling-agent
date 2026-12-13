@@ -15,6 +15,14 @@ export interface VoiceTurnInput {
   history: VoiceCallTranscript[];
   contact?: CrmContact | null;
   settings?: VoiceAgentSettings | null;
+  confidence?: number | null;
+}
+
+export interface UncertainSpeechEntity {
+  field: 'hotel' | 'destination' | 'budget' | 'speech';
+  rawPhrase: string;
+  possibleInterpretation?: string;
+  reason: string;
 }
 
 export type VoiceCustomerIntent =
@@ -28,6 +36,10 @@ export type VoiceCustomerIntent =
 
 export interface VoiceTurnOutput {
   replyText: string;
+  rawTranscript?: string;
+  normalizedTranscript?: string;
+  uncertainEntities?: UncertainSpeechEntity[];
+  needsClarification?: boolean;
   detectedLanguage: SupportedVoiceLanguage;
   nextStage: ConversationStage;
   extractedRequirements: Record<string, unknown>;
@@ -68,8 +80,20 @@ export class VoiceAiEngineService {
     }
     // Romanized Gujarati / Hindi cues
     const lower = t.toLowerCase();
-    if (/\b(kem cho|maja ma|ketla|tamare|amare|bhai|chhe|su|kyare|samay|nathi|karvi|karvu|mokli|tamara|hu)\b/.test(lower)) return 'gu-en';
-    if (/\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek|samajh|baad|kal|kare)\b/.test(lower)) return 'hi-en';
+    if (
+      /\b(kem cho|maja ma|ketla|tamare|amare|mari|tamaru|bhai|chhe|su|kyare|samay|nathi|karvi|karvu|mokli|tamara|hu|divas|ketlu|rajkot thi|ahmedabad thi|surat thi|javu|jawanu)\b/.test(
+        lower,
+      )
+    ) {
+      return 'gu-en';
+    }
+    if (
+      /\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek|samajh|baad|kal|kare|mera|hume|hamara|mujhe|aap|ek|teen|saat|paanch|lakh|hajar|hazaar|rupaye|rupya|jana|jaana|se\s+goa|hotel)\b/.test(
+        lower,
+      )
+    ) {
+      return 'hi-en';
+    }
     return fallback === 'gu' || fallback === 'hi' || fallback === 'ar' || fallback === 'gu-en' || fallback === 'hi-en'
       ? fallback
       : 'en';
@@ -295,15 +319,27 @@ export class VoiceAiEngineService {
       if (similarity >= 0.72) return true;
     }
 
-    // Check if candidate re-asks for an already-confirmed travel requirement slot
+    // Check if candidate re-asks for an already-confirmed travel requirement slot (EN / HI / GU)
     const cLow = candidate.toLowerCase();
-    if (reqs.destination && /\bwhich destination|where would you like|kis destination|kya destination\b/i.test(cLow)) {
+    if (
+      reqs.destination &&
+      /(?:which destination|where would you like|kis destination|kya destination|कहाँ जाना|कहां जाना|किस जगह|ક્યાં જવું)/i.test(cLow)
+    ) {
       return true;
     }
-    if ((reqs.adults || reqs.totalTravellers) && /\bhow many (?:people|travellers|travelers|adults)|ketla loko|kitne log\b/i.test(cLow)) {
+    if (
+      (reqs.adults || reqs.totalTravellers) &&
+      /(?:how many (?:people|travellers|travelers|adults)|ketla loko|kitne log|कितने लोग|कितने एडल्ट|કેટલા લોકો)/i.test(cLow)
+    ) {
       return true;
     }
-    if (reqs.budget && /\bwhat is your (?:approximate )?budget|kitna budget|ketlu rakhwu\b/i.test(cLow)) {
+    if (reqs.days && /(?:how many days|kitne din|ketla divas|कितने दिन|કેટલા દિવસ)/i.test(cLow)) {
+      return true;
+    }
+    if (
+      reqs.budget &&
+      /(?:what is your (?:approximate )?budget|kitna budget|ketlu rakhwu|बजट कितना|બજેટ કેટલું)/i.test(cLow)
+    ) {
       return true;
     }
     return false;
@@ -385,9 +421,131 @@ export class VoiceAiEngineService {
     return this.buildContextualFallbackReply(opts.lang, opts.reqs, opts.altFallback);
   }
 
+  private replaceUnicodeToken(str: string, token: string, replacement: string): string {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(?<=^|[^\\p{L}\\p{N}])${escaped}(?=$|[^\\p{L}\\p{N}])`, 'giu');
+    return str.replace(regex, replacement);
+  }
+
+  private normalizeIndicDigitsAndTerms(text: string): string {
+    const devanagariDigits = '०१२३४५६७८९';
+    const gujaratiDigits = '૦૧૨૩૪૫૬૭૮૯';
+    let out = text.replace(/[०-९]/g, (d) => String(devanagariDigits.indexOf(d))).replace(/[૦-૯]/g, (d) => String(gujaratiDigits.indexOf(d)));
+
+    // Convert fractional Indic quantities first ("डेढ़ लाख", "ढाई लाख", "દોઢ લાખ", "અઢી લાખ")
+    out = out
+      .replace(/(?:डेढ़|दोढ़|દોઢ)\s*(?:लाख|લાખ|lakh|lakhs|lac)/giu, '1.5 lakh')
+      .replace(/(?:ढाई|अढ़ाई|અઢી)\s*(?:लाख|લાખ|lakh|lakhs|lac)/giu, '2.5 lakh');
+
+    // Guard against misreading "Star Utsav" or similar ambiguous non-numeric phrases: never convert non-number words
+    const indicWordMap: Array<[string, string]> = [
+      ['शून्य', '0'], ['શૂન્ય', '0'],
+      ['एक', '1'], ['એક', '1'],
+      ['दो', '2'], ['બે', '2'],
+      ['तीन', '3'], ['ત્રણ', '3'],
+      ['चार', '4'], ['ચાર', '4'],
+      ['पांच', '5'], ['पाँच', '5'], ['પાંચ', '5'],
+      ['छह', '6'], ['छः', '6'], ['छे', '6'], ['છ', '6'],
+      ['सात', '7'], ['સાત', '7'],
+      ['आठ', '8'], ['આઠ', '8'],
+      ['नौ', '9'], ['નવ', '9'],
+      ['दस', '10'], ['દસ', '10'],
+      ['ग्यारह', '11'], ['અગિયાર', '11'],
+      ['बारह', '12'], ['બાર', '12'],
+      ['पंद्रह', '15'], ['પંદર', '15'],
+      ['बीस', '20'], ['વીસ', '20'],
+      ['पच्चीस', '25'], ['પચીસ', '25'],
+      ['तीस', '30'], ['ત્રીસ', '30'],
+      ['चालीस', '40'], ['ચાલીસ', '40'],
+      ['पचास', '50'], ['પચાસ', '50'],
+      ['साठ', '60'], ['સાઠ', '60'],
+      ['सत्तर', '70'], ['સિત્તેર', '70'],
+      ['अस्सी', '80'], ['એંસી', '80'],
+      ['नब्बे', '90'], ['નેવું', '90'],
+      ['सौ', 'hundred'], ['સો', 'hundred'],
+      ['हज़ार', 'thousand'], ['हजार', 'thousand'], ['હજાર', 'thousand'],
+      ['लाख', 'lakh'], ['લાખ', 'lakh'],
+      ['करोड़', 'crore'], ['કરોડ', 'crore'],
+      // Indic travel nouns
+      ['एडल्ट्स', 'adults'], ['एडल्ट', 'adults'], ['वयस्क', 'adults'], ['વયસ્ક', 'adults'], ['એડલ્ટ', 'adults'],
+      ['बच्चों', 'children'], ['बच्चे', 'children'], ['बच्चा', 'children'], ['બાળકો', 'children'], ['બાળક', 'children'],
+      ['लोगों', 'people'], ['लोग', 'people'], ['सदस्य', 'members'], ['લોકો', 'people'], ['સભ્યો', 'members'],
+      ['स्टार', 'star'], ['સ્ટાર', 'star'],
+      ['रूम', 'room'], ['कमरे', 'rooms'], ['कमरा', 'room'], ['રૂમ', 'room'],
+      ['दिनों', 'days'], ['दिन', 'days'], ['દિવસ', 'days'],
+      ['रातें', 'nights'], ['रात', 'nights'], ['રાત', 'nights'],
+      ['रुपये', 'rupees'], ['रुपया', 'rupees'], ['રૂપિયા', 'rupees'],
+      ['बजट', 'budget'], ['બજેટ', 'budget'],
+      ['फ़्लाइट', 'flight'], ['फ्लाइट', 'flight'], ['ફ્લાઇટ', 'flight'],
+      ['होटल', 'hotel'], ['હોટલ', 'hotel'],
+      ['लक्ज़री', 'luxury'], ['लग्जरी', 'luxury'], ['લક્ઝરી', 'luxury'],
+      ['डीलक्स', 'deluxe'], ['ડીલક્સ', 'deluxe'],
+      ['फैमिली', 'family'], ['परिवार', 'family'], ['ફેમિલી', 'family'],
+      ['हनीमून', 'honeymoon'], ['હનીમૂન', 'honeymoon'],
+    ];
+
+    for (const [token, repl] of indicWordMap) {
+      out = this.replaceUnicodeToken(out, token, repl);
+    }
+
+    const placeMap: Array<[string, string]> = [
+      ['गोवा', 'Goa'], ['ગોવા', 'Goa'],
+      ['दुबई', 'Dubai'], ['દુબઈ', 'Dubai'],
+      ['कश्मीर', 'Kashmir'], ['કાશ્મીર', 'Kashmir'],
+      ['केरला', 'Kerala'], ['केरल', 'Kerala'], ['કેરળ', 'Kerala'],
+      ['बाली', 'Bali'], ['બાલી', 'Bali'],
+      ['थाईलैंड', 'Thailand'], ['થાઈલેન્ડ', 'Thailand'],
+      ['मालदीव', 'Maldives'], ['માલદીવ', 'Maldives'],
+      ['सिंगापुर', 'Singapore'], ['સિંગાપોર', 'Singapore'],
+      ['यूरोप', 'Europe'], ['યુરોપ', 'Europe'],
+      ['मनाली', 'Manali'], ['મનાલી', 'Manali'],
+      ['शिमला', 'Shimla'], ['શિમલા', 'Shimla'],
+      ['स्विट्जरलैंड', 'Switzerland'], ['સ્વિટ્ઝર્લૅન્ડ', 'Switzerland'],
+      ['पेरिस', 'Paris'], ['પેરિસ', 'Paris'],
+      ['लंदन', 'London'], ['લંડન', 'London'],
+      ['अबू धाबी', 'Abu Dhabi'], ['અબુ ધાબી', 'Abu Dhabi'],
+      ['श्रीलंका', 'Sri Lanka'], ['શ્રીલંકા', 'Sri Lanka'],
+      ['वियतनाम', 'Vietnam'], ['વિયેતનામ', 'Vietnam'],
+      ['मलेशिया', 'Malaysia'], ['મલેશિયા', 'Malaysia'],
+      ['मॉरीशस', 'Mauritius'], ['મોરેશિયસ', 'Mauritius'],
+      ['लद्दाख', 'Ladakh'], ['લદાખ', 'Ladakh'],
+      ['राजस्थान', 'Rajasthan'], ['રાજસ્થાન', 'Rajasthan'],
+      ['अंडमान', 'Andaman'], ['આંદામાન', 'Andaman'],
+      ['चारधाम', 'Chardham'], ['ચારધામ', 'Chardham'],
+      ['केदारनाथ', 'Kedarnath'], ['કેદારનાથ', 'Kedarnath'],
+      ['राजकोट', 'Rajkot'], ['રાજકોટ', 'Rajkot'],
+      ['अहमदाबाद', 'Ahmedabad'], ['અમદાવાદ', 'Ahmedabad'],
+      ['सूरत', 'Surat'], ['સુરત', 'Surat'],
+      ['वडोदरा', 'Vadodara'], ['बड़ौदा', 'Vadodara'], ['વડોદરા', 'Vadodara'],
+      ['मुंबई', 'Mumbai'], ['મુંબઈ', 'Mumbai'],
+      ['दिल्ली', 'Delhi'], ['દિલ્હી', 'Delhi'],
+      ['पुणे', 'Pune'], ['पुने', 'Pune'], ['પૂણે', 'Pune'],
+      ['जयपुर', 'Jaipur'], ['જયપુર', 'Jaipur'],
+      ['बेंगलुरु', 'Bengaluru'], ['બેંગલોર', 'Bengaluru'],
+      ['जामनगर', 'Jamnagar'], ['જામનગર', 'Jamnagar'],
+      ['भावनगर', 'Bhavnagar'], ['ભાવનગર', 'Bhavnagar'],
+      ['गांधीनगर', 'Gandhinagar'], ['ગાંધીનગર', 'Gandhinagar'],
+      ['उदयपुर', 'Udaipur'], ['ઉદયપુર', 'Udaipur'],
+    ];
+    for (const [token, repl] of placeMap) {
+      out = this.replaceUnicodeToken(out, token, repl);
+    }
+
+    // Map known Indian departure city postpositions ("Rajkot से Goa" / "rajkot se goa" / "રાજકોટ થી ગોવા" -> "from Rajkot Goa")
+    const knownCityAlt =
+      'rajkot|ahmedabad|surat|vadodara|baroda|mumbai|delhi|pune|jaipur|bengaluru|bangalore|jamnagar|bhavnagar|gandhinagar|udaipur|hyderabad|chennai|kolkata|indore|nagpur|goa|dubai|kerala|manali|shimla';
+    out = out.replace(
+      new RegExp(`(?<=^|[^\\p{L}\\p{N}])(${knownCityAlt})\\s+(?:से|થી|se|thi)(?=$|[^\\p{L}\\p{N}])`, 'giu'),
+      (_m, city) => `from ${city}`,
+    );
+
+    return out;
+  }
+
   private normalizeSpokenNumbers(text: string): string {
-    const preNormalized = text.replace(
-      /\b(do|be|char)\s+(sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|din|divas|log|loko|people|persons|members|adults?|child(?:ren)?|kids?|rooms?|days?|nights?|baje|vage)\b/gi,
+    const indicReady = this.normalizeIndicDigitsAndTerms(text);
+    const preNormalized = indicReady.replace(
+      /\b(do|be|char)\s+(sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|din|divas|log|loko|people|persons|members|adults?|child(?:ren)?|kids?|rooms?|days?|nights?|star|rupees|baje|vage)\b/gi,
       (_m, numWord, suffix) => {
         const w = String(numWord).toLowerCase();
         const val = w === 'char' ? '4' : '2';
@@ -400,7 +558,7 @@ export class VoiceAiEngineService {
       ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15, sixteen: 16,
       seventeen: 17, eighteen: 18, nineteen: 19,
       ek: 1, tran: 3, panch: 5, chha: 6, saat: 7, aath: 8, nau: 9, das: 10,
-      teen: 3,
+      teen: 3, paanch: 5,
     };
     const tens: Record<string, number> = {
       twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90,
@@ -414,7 +572,7 @@ export class VoiceAiEngineService {
     };
 
     const wordPattern =
-      '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|ek|tran|panch|chha|saat|aath|nau|das|teen|bees|tees|chalis|pachas|saath|sattar|assi|nabbe|hundred|sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|\\d+(?:\\.\\d+)?)';
+      '(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|ek|tran|panch|paanch|chha|saat|aath|nau|das|teen|bees|tees|chalis|pachas|saath|sattar|assi|nabbe|hundred|sau|thousand|hajar|hazaar|lakh|lakhs|lac|lacs|crore|\\d+(?:\\.\\d+)?)';
     const seqRegex = new RegExp(`\\b(${wordPattern}(?:[\\s-]+${wordPattern})*)\\b`, 'gi');
 
     return preNormalized.replace(seqRegex, (full) => {
@@ -467,21 +625,124 @@ export class VoiceAiEngineService {
     return { trigger: false };
   }
 
+  private stripNegatedCorrections(normalizedLower: string): string {
+    const out = normalizedLower
+      .replace(/\bnot\s+interested\s+in\s+[a-z\s]{2,25}(?=[,;.]|\bwant\b|\bneed\b|\binstead\b|$)/gi, ' ')
+      .replace(
+        /(?:^|[\s,])(?:not|nahi|nahin|नहीं|नही|નથી|નહીં)\s+(?:\d[\d,.\s]*(?:star|adults?|children|kids?|people|rooms?|days?|nights?|lakh|thousand|k|rupees)?|[a-z]{3,20})(?=\s*(?:,|nahi|nahin|नहीं|नही|નથી|નહીં|\bmake\b|\bwant\b|\binstead\b|\d))/giu,
+        ' ',
+      )
+      .replace(
+        /(?:\d[\d,.\s]*(?:star|adults?|children|kids?|people|rooms?|days?|nights?|lakh|thousand|k|rupees)?|\b[a-z]{3,20})\s+(?:nahi|nahin|cancel|नहीं|नही|નથી|નહીં)(?=$|[\s,;.])/giu,
+        ' ',
+      );
+    return out.replace(/\s+/g, ' ').trim();
+  }
+
+  detectSpeechAmbiguity(
+    rawText: string,
+    normalizedText: string,
+    confidence?: number | null,
+  ): { uncertainEntities: UncertainSpeechEntity[]; needsClarification: boolean } {
+    const uncertainEntities: UncertainSpeechEntity[] = [];
+    const lowerRaw = rawText.toLowerCase().trim();
+    const lowerNorm = normalizedText.toLowerCase().trim();
+
+    if (typeof confidence === 'number' && confidence < 0.65) {
+      uncertainEntities.push({
+        field: 'speech',
+        rawPhrase: rawText.trim(),
+        reason: `Low STT confidence (${confidence.toFixed(2)})`,
+      });
+    }
+
+    const homophoneMatch = rawText.match(/\b(star\s+(?:utsav|utsaav|plus|gold|bharat|sports|channel)|utsav\s+hotel)\b/i);
+    if (homophoneMatch) {
+      uncertainEntities.push({
+        field: 'hotel',
+        rawPhrase: homophoneMatch[1].trim(),
+        possibleInterpretation: '7 Star hotel category vs specific hotel name',
+        reason: 'Ambiguous STT phrase resembling a hotel star category or unverified hotel name',
+      });
+    } else if (
+      /\b(?:koi|kuch|something|maybe|like|some|jaisa|aisa|shayad|pata nahi|कोई|कुछ|શાયદ|કંઈક)\s+(?:[a-z\p{L}]+\s+){0,2}(?:hotel|resort|होटल|હોટલ)\b/iu.test(
+        lowerNorm,
+      ) ||
+      /\b(?:hotel|resort|होटल|હોટલ)\s+(?:koi|kuch|something|naam|star|कोई|कुछ|કંઈક)\b/iu.test(lowerNorm) ||
+      (/\b(?:hotel|होटल|હોટલ)\b/iu.test(lowerNorm) && /(\.{2,}|…|\?\?)/.test(rawText))
+    ) {
+      uncertainEntities.push({
+        field: 'hotel',
+        rawPhrase: rawText.trim(),
+        possibleInterpretation: 'Hotel category vs specific hotel name',
+        reason: 'Ambiguous or incomplete hotel reference requires customer clarification',
+      });
+    } else if (
+      /\bstar\b/i.test(lowerRaw) &&
+      !/\b[3457]\s*star\b/i.test(lowerNorm) &&
+      !/\b(?:three|four|five|seven|3|4|5|7)\s*star\b/i.test(lowerNorm)
+    ) {
+      uncertainEntities.push({
+        field: 'hotel',
+        rawPhrase: rawText.trim(),
+        possibleInterpretation: 'Hotel star category vs specific hotel name',
+        reason: 'Unclear "star" mention without confirmed rating or hotel name',
+      });
+    }
+
+    return {
+      uncertainEntities,
+      needsClarification: uncertainEntities.length > 0,
+    };
+  }
+
+  private buildClarificationReply(
+    lang: SupportedVoiceLanguage,
+    uncertainEntities: UncertainSpeechEntity[],
+  ): string {
+    const isGu = lang === 'gu' || lang === 'gu-en';
+    const isHi = lang === 'hi' || lang === 'hi-en';
+    const hotelUncertain = uncertainEntities.find((e) => e.field === 'hotel');
+
+    if (hotelUncertain) {
+      const mentionsStarCategory =
+        /category/i.test(hotelUncertain.possibleInterpretation || '') || /\bstar\b/i.test(hotelUncertain.rawPhrase);
+      if (mentionsStarCategory) {
+        if (isGu) return 'માફ કરશો, અવાજ સ્પષ્ટ નહોતો — શું તમે 7 સ્ટાર હોટલ કેટેગરીની વાત કરી રહ્યા છો કે કોઈ ખાસ હોટલનું નામ જણાવી રહ્યા છો?';
+        if (isHi) return 'क्या आप सेवन स्टार होटल कैटेगरी की बात कर रहे हैं या किसी खास होटल का नाम बता रहे हैं?';
+        return 'Sorry, I want to clarify — are you referring to a 7-star hotel category, or a specific hotel name?';
+      }
+      if (isGu) return 'માફ કરશો, હોટલનું નામ સ્પષ્ટ સંભળાયું નથી — શું તમે કોઈ ખાસ હોટલનું નામ અથવા 3, 4 કે 5 સ્ટાર કેટેગરી જણાવશો?';
+      if (isHi) return 'माफ़ कीजिए, होटल का नाम ठीक से समझ नहीं आया — क्या आप किसी खास होटल का नाम या होटल कैटेगरी दोबारा बता सकते हैं?';
+      return 'Sorry, I did not catch the hotel details clearly — could you share the specific hotel name or preferred star category?';
+    }
+
+    if (isGu) return 'માફ કરશો, અવાજ થોડો અસ્પષ્ટ હતો — શું તમે ફરીથી ધીમેથી જણાવશો?';
+    if (isHi) return 'माफ़ कीजिए, आपकी आवाज़ थोड़ी अस्पष्ट थी — कृपया क्या आप अपनी बात एक बार फिर बता सकते हैं?';
+    return 'Sorry, your voice was a bit unclear — could you please repeat that once more?';
+  }
+
   extractRequirementsFromText(
     text: string,
     existing: Record<string, unknown> = {},
     history: VoiceCallTranscript[] = [],
+    confidence: number | null = null,
   ): Record<string, unknown> {
     const updated: Record<string, unknown> = { ...existing };
     const normalized = this.normalizeSpokenNumbers(text);
+    const cleanedLower = this.stripNegatedCorrections(normalized.toLowerCase());
     const lower = normalized.toLowerCase();
+    const ambiguity = this.detectSpeechAmbiguity(text, normalized, confidence);
+
+    if (!('hotelName' in updated)) updated.hotelName = null;
+    if (!('hotelCategory' in updated)) updated.hotelCategory = null;
 
     const nameStopWords = new Set([
       'planning', 'looking', 'calling', 'travelling', 'traveling', 'travel', 'interested', 'busy',
       'ok', 'okay', 'fine', 'good', 'sorry', 'not', 'trying', 'booking', 'searching', 'asking',
       'from', 'here', 'going', 'speaking', 'want', 'need', 'actually', 'very', 'sure', 'tamne',
       'tamaru', 'bolu', 'karu', 'chhu', 'hoon', 'hai', 'just', 'still', 'also', 'calling', 'happy',
-      'glad', 'ready', 'getting', 'making', 'telling', 'free', 'available',
+      'glad', 'ready', 'getting', 'making', 'telling', 'free', 'available', 'hotel', 'star',
     ]);
     const nameMatch = text.match(/\b(?:my name is|this is|i am|i'm|myself|mera naam|mara naam|hu)\s+([a-zA-Z]{2,20})(?:\s+([a-zA-Z]{2,20}))?/i);
     if (nameMatch) {
@@ -498,8 +759,22 @@ export class VoiceAiEngineService {
       }
     }
 
+    let textWithoutFromClause = cleanedLower;
+    const fromMatches = Array.from(cleanedLower.matchAll(/\bfrom\s+([a-z]{3,20})\b/gi));
+    const validFrom = fromMatches.filter(
+      (m) =>
+        !/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|tomorrow|today|me|you|\d)\b/i.test(
+          m[1],
+        ),
+    );
+    if (validFrom.length > 0) {
+      const latestFrom = validFrom[validFrom.length - 1];
+      updated.departureCity = latestFrom[1].charAt(0).toUpperCase() + latestFrom[1].slice(1).toLowerCase();
+      textWithoutFromClause = textWithoutFromClause.replace(latestFrom[0], ' ');
+    }
+
     const destMatches = Array.from(
-      lower.matchAll(
+      textWithoutFromClause.matchAll(
         /\b(dubai|singapore|kashmir|europe|bali|thailand|maldives|goa|kerala|manali|shimla|switzerland|paris|london|abu dhabi|sri lanka|vietnam|malaysia|mauritius|ladakh|rajasthan|andaman|chardham|kedarnath)\b/gi,
       ),
     );
@@ -509,16 +784,6 @@ export class VoiceAiEngineService {
         .split(' ')
         .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
         .join(' ');
-    }
-
-    const fromMatch = lower.match(/\bfrom\s+([a-z]{3,20})\b/i);
-    if (
-      fromMatch &&
-      !/\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec|tomorrow|today|\d)\b/i.test(
-        fromMatch[1],
-      )
-    ) {
-      updated.departureCity = fromMatch[1].charAt(0).toUpperCase() + fromMatch[1].slice(1).toLowerCase();
     }
 
     const monthNames =
@@ -550,37 +815,41 @@ export class VoiceAiEngineService {
     }
 
     const budgetMatch =
-      lower.match(
+      cleanedLower.match(
         /(?:under|budget(?:\s+(?:is|of|around))?|around|upto|up\s+to|approx(?:imately)?|rs\.?|inr|usd|aed|eur|gbp|\$|₹)\s*(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|lac|rupees|inr|dollars?|usd|aed)?\b/i,
       ) ||
-      lower.match(/\b(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|lac|rupees|dollars?|usd|aed)\b/i) ||
-      lower.match(/\b(\d[\d,]{3,})\b()/i);
+      cleanedLower.match(/\b(\d[\d,]*(?:\.\d+)?)\s*(k|lakhs?|lac|rupees|dollars?|usd|aed)\b/i) ||
+      cleanedLower.match(/\b(\d[\d,]{3,7})\b()/i);
     if (budgetMatch) {
       let amount = Number(budgetMatch[1].replace(/,/g, ''));
       const unit = (budgetMatch[2] || '').toLowerCase();
       if (unit === 'k') amount *= 1000;
       if (unit.startsWith('lakh') || unit === 'lac') amount *= 100000;
-      const isLikelyYear = !unit && amount >= 2020 && amount <= 2035 && !/\b(budget|under|rs|inr|rupees|usd|aed|\$|₹)\b/i.test(lower);
-      if (!isLikelyYear && Number.isFinite(amount) && amount >= 500) {
+      const isLikelyYear = !unit && amount >= 2020 && amount <= 2035 && !/\b(budget|under|rs|inr|rupees|usd|aed|\$|₹)\b/i.test(cleanedLower);
+      const looksLikePhone = !unit && String(Math.round(amount)).length >= 10;
+      if (!isLikelyYear && !looksLikePhone && Number.isFinite(amount) && amount >= 500) {
         updated.budget = Math.round(amount);
-        if (/\b(usd|dollars?)\b|\$/i.test(lower) || unit === 'usd' || unit.startsWith('dollar')) {
+        if (/\b(usd|dollars?)\b|\$/i.test(cleanedLower) || unit === 'usd' || unit.startsWith('dollar')) {
           updated.budgetCurrency = 'USD';
-        } else if (/\b(aed|dirhams?)\b/i.test(lower) || unit === 'aed') {
+        } else if (/\b(aed|dirhams?)\b/i.test(cleanedLower) || unit === 'aed') {
           updated.budgetCurrency = 'AED';
         } else {
           updated.budgetCurrency = 'INR';
         }
-        if (/\b(per person|per head|each|pp|har ek|vyakti)\b/i.test(lower)) {
+        if (
+          /\b(per person|per head|each|pp|har ek|vyakti)\b/i.test(cleanedLower) ||
+          /पर\s*पर्सन|प्रति\s*व्यक्ति|પર\s*પર્સન/u.test(text)
+        ) {
           updated.budgetType = 'per_person';
-        } else if (/\b(total|overall|combined|all together|whole family|sab milake|package budget)\b/i.test(lower)) {
+        } else if (/\b(total|overall|combined|all together|whole family|sab milake|package budget)\b/i.test(cleanedLower)) {
           updated.budgetType = 'total';
         }
       }
     }
 
-    const adultsMatch = lower.match(/(\d+)\s*(?:adults?)\b/i);
-    const childrenMatch = lower.match(/(\d+)\s*(?:child|children|kids?)\b/i);
-    const peopleMatch = lower.match(/(\d+)\s*(?:people|persons|members|pax|travellers?|travelers?|log|loko)\b/i);
+    const adultsMatch = cleanedLower.match(/(\d+)\s*(?:adults?)\b/i);
+    const childrenMatch = cleanedLower.match(/(\d+)\s*(?:child|children|kids?)\b/i);
+    const peopleMatch = cleanedLower.match(/(\d+)\s*(?:people|persons|members|pax|travellers?|travelers?|log|loko)\b/i);
     if (adultsMatch) {
       updated.adults = Number(adultsMatch[1]);
     } else if (peopleMatch) {
@@ -595,22 +864,52 @@ export class VoiceAiEngineService {
       updated.totalTravellers = Number(adultsMatch[1]) + (Number(updated.children || 0) || 0);
     }
 
-    const roomsMatch = lower.match(/(\d+)\s*(?:rooms?|suites?)\b/i);
+    const roomsMatch = cleanedLower.match(/(\d+)\s*(?:rooms?|suites?)\b/i);
     if (roomsMatch) updated.rooms = Number(roomsMatch[1]);
 
-    const daysMatch = lower.match(/(\d+)\s*(?:days|day|din|divas)/i) || lower.match(/(\d+)\s*(?:nights|night)/i);
+    const daysMatch = cleanedLower.match(/(\d+)\s*(?:days|day|din|divas)/i) || cleanedLower.match(/(\d+)\s*(?:nights|night)/i);
     if (daysMatch) updated.days = Number(daysMatch[1]);
 
-    if (/\b(3\s*star|4\s*star|5\s*star|luxury|resort|budget hotel|standard hotel|deluxe)\b/i.test(lower)) {
-      updated.hotelPreference = lower.match(/\b(3\s*star|4\s*star|5\s*star|luxury|resort|budget hotel|standard hotel|deluxe)\b/i)?.[0];
+    const hotelAmbiguous = ambiguity.uncertainEntities.some((e) => e.field === 'hotel' || e.field === 'speech');
+    if (!hotelAmbiguous) {
+      const catMatches = Array.from(
+        cleanedLower.matchAll(/\b(3\s*star|4\s*star|5\s*star|7\s*star|luxury|resort|budget hotel|standard hotel|deluxe)\b/gi),
+      );
+      if (catMatches.length > 0) {
+        const chosenCategory = catMatches[catMatches.length - 1][1].replace(/\s+/g, ' ').trim();
+        updated.hotelCategory = chosenCategory;
+        updated.hotelPreference = chosenCategory;
+      }
+
+      const namedHotelBefore = text.match(
+        /\b([A-Z][A-Za-z&']{2,20}(?:\s+[A-Z][A-Za-z&']{2,20}){0,2})\s+(?:hotel|palace|residency|resort)\b/,
+      );
+      const namedHotelAfter = text.match(
+        /\bhotel\s+([A-Z][A-Za-z&']{2,20}(?:\s+[A-Z][A-Za-z&']{2,20}){0,2})\b/,
+      );
+      const candidateHotel = (namedHotelBefore?.[1] || namedHotelAfter?.[1] || '').trim();
+      if (
+        candidateHotel &&
+        !/\b(star|three|four|five|seven|luxury|budget|standard|deluxe|chahiye|utsav|plus|gold|koi|kuch|something)\b/i.test(
+          candidateHotel,
+        ) &&
+        !/^\d/.test(candidateHotel)
+      ) {
+        updated.hotelName = candidateHotel;
+        updated.hotelPreference =
+          typeof updated.hotelCategory === 'string' && updated.hotelCategory
+            ? `${candidateHotel} (${updated.hotelCategory})`
+            : candidateHotel;
+      }
     }
-    if (/\b(without flight|no flight|exclude flight)\b/i.test(lower)) {
+
+    if (/\b(without flight|no flight|exclude flight)\b/i.test(cleanedLower)) {
       updated.flightRequirements = 'Without flights';
-    } else if (/\b(with flight|flights?|air ticket|airfare)\b/i.test(lower)) {
+    } else if (/\b(with flight|flights?|air ticket|airfare)\b/i.test(cleanedLower)) {
       updated.flightRequirements = 'Flights requested';
     }
-    if (/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i.test(lower)) {
-      updated.transportPreference = lower.match(/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i)?.[0];
+    if (/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i.test(cleanedLower)) {
+      updated.transportPreference = cleanedLower.match(/\b(private cab|cab|tempo traveller|volvo|train|ac vehicle)\b/i)?.[0];
     }
 
     const reqHits = text.match(
@@ -686,27 +985,125 @@ export class VoiceAiEngineService {
     return featured.items;
   }
 
-  async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
-    const { call, utterance, history, contact, settings } = input;
-    const detectedLanguage = this.detectLanguage(utterance, call.language);
+  private isPrematureBookingSuggestion(reply: string, reqs: Record<string, unknown>, packages: TravelPackage[]): boolean {
+    const coreMissing =
+      !reqs.destination ||
+      (!reqs.adults && !reqs.totalTravellers) ||
+      !reqs.budget ||
+      (!reqs.days && !reqs.travelStartDate);
+    const asksBooking =
+      /(?:\bbook\s+(?:kar|karo|karein|kar dein|kar du|it|flight|ticket|hotel)|confirm\s+booking|फ़्लाइट\s+बुक|फ्लाइट\s+बुक|बुक\s+कर\s+दें|બુક\s+કરી)/iu.test(
+        reply,
+      );
+    return asksBooking && (coreMissing || packages.length === 0);
+  }
 
-    if (this.isJarvisBdeMode(settings, utterance, call.extractedRequirements || {})) {
-      return this.processBdeTurn({ ...input, settings }, detectedLanguage);
+  private parseStructuredGeminiPayload(
+    rawText: string,
+    ambiguity: { uncertainEntities: UncertainSpeechEntity[]; needsClarification: boolean },
+  ): {
+    replyText: string;
+    confirmedUpdates: Record<string, unknown>;
+    needsClarification: boolean;
+  } {
+    const trimmed = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed) as {
+          replyText?: unknown;
+          confirmedUpdates?: Record<string, unknown>;
+          needsClarification?: unknown;
+        };
+        const safeUpdates: Record<string, unknown> = {};
+        const allowedKeys = new Set([
+          'destination',
+          'departureCity',
+          'travelStartDate',
+          'returnDate',
+          'days',
+          'adults',
+          'children',
+          'totalTravellers',
+          'rooms',
+          'hotelCategory',
+          'hotelName',
+          'budget',
+          'budgetType',
+          'flightRequirements',
+          'transportPreference',
+          'specialRequests',
+          'customerName',
+          'tripType',
+        ]);
+        if (parsed.confirmedUpdates && typeof parsed.confirmedUpdates === 'object') {
+          for (const [k, v] of Object.entries(parsed.confirmedUpdates)) {
+            if (!allowedKeys.has(k) || v === null || v === undefined || v === '') continue;
+            if (k === 'hotelName' && typeof v === 'string') {
+              if (/^\s*[3457]\s*star\b/i.test(v)) {
+                safeUpdates.hotelCategory = v.trim().toLowerCase();
+                continue;
+              }
+              if (ambiguity.needsClarification || /\b(star\s+(?:utsav|plus|gold|bharat)|koi|kuch|something)\b/i.test(v)) {
+                continue;
+              }
+            }
+            if ((k === 'days' || k === 'adults' || k === 'children' || k === 'totalTravellers' || k === 'rooms' || k === 'budget') && typeof v !== 'number') {
+              const num = Number(v);
+              if (!Number.isFinite(num)) continue;
+              safeUpdates[k] = num;
+              continue;
+            }
+            safeUpdates[k] = v;
+          }
+          if (typeof safeUpdates.hotelName === 'string') {
+            safeUpdates.hotelPreference =
+              typeof safeUpdates.hotelCategory === 'string'
+                ? `${safeUpdates.hotelName} (${safeUpdates.hotelCategory})`
+                : safeUpdates.hotelName;
+          } else if (typeof safeUpdates.hotelCategory === 'string') {
+            safeUpdates.hotelPreference = safeUpdates.hotelCategory;
+          }
+        }
+        return {
+          replyText: typeof parsed.replyText === 'string' && parsed.replyText.trim() ? parsed.replyText.trim() : trimmed,
+          confirmedUpdates: safeUpdates,
+          needsClarification: Boolean(parsed.needsClarification),
+        };
+      } catch {
+        // Fallback cleanly to plain-text Gemini output
+      }
+    }
+    return { replyText: rawText.trim(), confirmedUpdates: {}, needsClarification: false };
+  }
+
+  async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
+    const { call, utterance, history, contact, settings, confidence = null } = input;
+    const rawTranscript = utterance;
+    const normalizedTranscript = this.normalizeSpokenNumbers(rawTranscript);
+    const detectedLanguage = this.detectLanguage(rawTranscript, call.language);
+
+    if (this.isJarvisBdeMode(settings, rawTranscript, call.extractedRequirements || {})) {
+      const bdeOut = await this.processBdeTurn({ ...input, settings }, detectedLanguage);
+      return {
+        ...bdeOut,
+        rawTranscript,
+        normalizedTranscript,
+        uncertainEntities: [],
+        needsClarification: false,
+      };
     }
 
-    const mergedReqs = this.extractRequirementsFromText(
-      utterance,
-      {
-        ...(call.extractedRequirements || {}),
-        ...(contact?.destination ? { destination: contact.destination } : {}),
-        ...(contact?.budget ? { budget: contact.budget } : {}),
-        ...(contact?.adults ? { adults: contact.adults } : {}),
-      },
-      history,
-    );
+    const baseExisting: Record<string, unknown> = {
+      ...(call.extractedRequirements || {}),
+      ...(contact?.destination ? { destination: contact.destination } : {}),
+      ...(contact?.budget ? { budget: contact.budget } : {}),
+      ...(contact?.adults ? { adults: contact.adults } : {}),
+    };
+    const ambiguity = this.detectSpeechAmbiguity(rawTranscript, normalizedTranscript, confidence);
+    const mergedReqs = this.extractRequirementsFromText(rawTranscript, baseExisting, history, confidence);
 
-    const ending = this.detectCallEndingIntent(utterance, history);
-    const handover = this.detectHandoverTrigger(utterance);
+    const ending = this.detectCallEndingIntent(rawTranscript, history);
+    const handover = this.detectHandoverTrigger(rawTranscript);
     const intent = this.classifyIntent(mergedReqs, ending, handover);
 
     if (ending.shouldHangup) {
@@ -714,6 +1111,10 @@ export class VoiceAiEngineService {
       const replyText = this.preventRepetition(closingRaw, history, detectedLanguage, closingRaw, mergedReqs);
       return {
         replyText,
+        rawTranscript,
+        normalizedTranscript,
+        uncertainEntities: ambiguity.uncertainEntities,
+        needsClarification: false,
         detectedLanguage,
         nextStage: 'completed',
         extractedRequirements: mergedReqs,
@@ -743,6 +1144,10 @@ export class VoiceAiEngineService {
       );
       return {
         replyText: handoverText,
+        rawTranscript,
+        normalizedTranscript,
+        uncertainEntities: ambiguity.uncertainEntities,
+        needsClarification: false,
         detectedLanguage,
         nextStage: 'handover',
         extractedRequirements: mergedReqs,
@@ -759,15 +1164,51 @@ export class VoiceAiEngineService {
       };
     }
 
-    const nextStage = this.determineNextStage(call.conversationStage, mergedReqs, packages);
-    const offerWhatsAppShare = /\b(whatsapp|send|share|details|itinerary|quote|quotation)\b/i.test(utterance);
+    // Immediate STT ambiguity safeguard (e.g. "Star Utsav" / low confidence): never confirm unverified hotel or jump to booking
+    if (ambiguity.needsClarification) {
+      const clarReply = this.buildClarificationReply(detectedLanguage, ambiguity.uncertainEntities);
+      const finalReqs: Record<string, unknown> = {
+        ...mergedReqs,
+        uncertainEntities: ambiguity.uncertainEntities,
+      };
+      return {
+        replyText: clarReply,
+        rawTranscript,
+        normalizedTranscript,
+        uncertainEntities: ambiguity.uncertainEntities,
+        needsClarification: true,
+        detectedLanguage,
+        nextStage: 'requirements',
+        extractedRequirements: finalReqs,
+        recommendedPackages: packages,
+        selectedPackageId: call.selectedPackageId,
+        shouldTransferToHuman: false,
+        shouldHangup: false,
+        intent,
+        offerWhatsAppShare: false,
+        geminiFirstTokenMs: null,
+        geminiMs: 0,
+        usedFallbackReply: false,
+      };
+    }
 
-    // Try Gemini if configured
+    const nextStage = this.determineNextStage(call.conversationStage, mergedReqs, packages);
+    const offerWhatsAppShare = /\b(whatsapp|send|share|details|itinerary|quote|quotation)\b/i.test(rawTranscript);
+
     const apiKey = await this.resolveGeminiApiKey();
     if (apiKey && this.geminiService) {
       const geminiStart = performance.now();
       try {
-        const systemPrompt = this.buildSystemPrompt(detectedLanguage, nextStage, mergedReqs, packages, contact, history);
+        const systemPrompt = this.buildSystemPrompt(
+          detectedLanguage,
+          nextStage,
+          mergedReqs,
+          packages,
+          contact,
+          history,
+          ambiguity.uncertainEntities,
+          confidence,
+        );
         const geminiRes = await this.geminiService.generateResponse({
           apiKey,
           systemPrompt,
@@ -775,27 +1216,44 @@ export class VoiceAiEngineService {
             role: h.speaker === 'customer' ? 'user' : 'model',
             text: h.text,
           })),
-          message: utterance,
-          temperature: 0.4,
-          maxTokens: 150,
-          timeoutMs: 3500,
+          message: rawTranscript,
+          temperature: 0.35,
+          maxTokens: 260,
+          timeoutMs: 3800,
+          responseMimeType: 'application/json',
         });
         if (geminiRes.text?.trim()) {
+          const parsedGem = this.parseStructuredGeminiPayload(geminiRes.text, ambiguity);
+          const refinedReqs = { ...mergedReqs, ...parsedGem.confirmedUpdates };
+          let candidateReply = parsedGem.replyText;
+
+          if (parsedGem.needsClarification && !candidateReply) {
+            candidateReply = this.buildClarificationReply(detectedLanguage, ambiguity.uncertainEntities);
+          }
+
+          if (this.isPrematureBookingSuggestion(candidateReply, refinedReqs, packages)) {
+            candidateReply = this.buildDeterministicReply(detectedLanguage, refinedReqs, packages, offerWhatsAppShare, baseExisting);
+          }
+
           const safeReply = await this.preventRepetitionWithRegen({
-            candidate: geminiRes.text.trim(),
-            utterance,
+            candidate: candidateReply,
+            utterance: rawTranscript,
             history,
             lang: detectedLanguage,
-            reqs: mergedReqs,
+            reqs: refinedReqs,
             apiKey,
             systemPrompt,
           });
           const geminiMs = Math.round((performance.now() - geminiStart) * 100) / 100;
           return {
             replyText: safeReply,
+            rawTranscript,
+            normalizedTranscript,
+            uncertainEntities: ambiguity.uncertainEntities,
+            needsClarification: parsedGem.needsClarification,
             detectedLanguage,
-            nextStage,
-            extractedRequirements: mergedReqs,
+            nextStage: this.determineNextStage(call.conversationStage, refinedReqs, packages),
+            extractedRequirements: refinedReqs,
             recommendedPackages: packages,
             selectedPackageId: packages[0]?.id || call.selectedPackageId,
             shouldTransferToHuman: false,
@@ -812,10 +1270,20 @@ export class VoiceAiEngineService {
       }
     }
 
-    const rawDeterministic = this.buildDeterministicReply(detectedLanguage, mergedReqs, packages, offerWhatsAppShare);
+    const rawDeterministic = this.buildDeterministicReply(
+      detectedLanguage,
+      mergedReqs,
+      packages,
+      offerWhatsAppShare,
+      baseExisting,
+    );
     const replyText = this.preventRepetition(rawDeterministic, history, detectedLanguage, undefined, mergedReqs);
     return {
       replyText,
+      rawTranscript,
+      normalizedTranscript,
+      uncertainEntities: ambiguity.uncertainEntities,
+      needsClarification: false,
       detectedLanguage,
       nextStage,
       extractedRequirements: mergedReqs,
@@ -890,29 +1358,47 @@ export class VoiceAiEngineService {
     packages: TravelPackage[],
     contact?: CrmContact | null,
     history: VoiceCallTranscript[] = [],
+    uncertainEntities: UncertainSpeechEntity[] = [],
+    confidence: number | null = null,
   ): string {
     const pkgContext = packages
       .map(
         (p) =>
-          `- ${p.name} (${p.packageCode}): ${p.destination}, ${p.duration}, Price: ${p.currency} ${p.pricePerPerson}/person (Starting ${p.startingPrice}), Hotel: ${p.hotelCategory || 'Standard'}`,
+          `- ${p.name} (${p.packageCode}): ${p.destination}, ${p.duration}, Price: ${p.currency} ${p.pricePerPerson}/person (Starting ${p.startingPrice}), Hotel Category: ${p.hotelCategory || 'Standard'}`,
       )
       .join('\n');
 
+    const missingFields = [
+      !reqs.destination && 'destination',
+      !reqs.days && !reqs.travelStartDate && 'days_or_travelStartDate',
+      !reqs.adults && !reqs.totalTravellers && 'travellers',
+      !reqs.budget && 'budget',
+      !reqs.hotelCategory && !reqs.hotelName && 'hotelCategory',
+    ].filter(Boolean);
+
     return [
-      'You are Aarav, a warm, experienced travel consultant at Jainam Tours & Travellers.',
-      'If asked whether you are AI, answer honestly. Never impersonate a human.',
-      `Speak naturally in ${lang} (1-2 short conversational sentences, max 25 words total).`,
+      'You are Aarav, an experienced, warm human-like travel consultant at Jainam Tours & Travellers.',
+      'Return valid JSON matching this schema: {"replyText": string, "confirmedUpdates": object, "needsClarification": boolean, "uncertainFields": string[]}.',
+      'If asked whether you are AI, answer honestly. Never pretend to be human.',
+      `Respond naturally in ${lang} (prefer clean natural Hindi script for hi, Gujarati script for gu, warm Indian English for en) in 1-2 short sentences.`,
       history.length > 0
-        ? 'Greeting was already spoken earlier. NEVER repeat greetings or repeat the exact same reassurance phrase from earlier turns.'
+        ? 'Greeting was already spoken earlier. NEVER repeat greetings or echo earlier phrasing.'
         : 'Keep opening warm and brief.',
-      'NEVER ask for information already present in Collected requirements below (destination, travelStartDate, days, adults, children, budget, departureCity, hotelPreference, transportPreference, callbackTime).',
-      'First briefly acknowledge what the customer just said, then ask only ONE natural follow-up question or answer their question.',
-      'If the customer updates a requirement (for example changing group size or budget), accept the latest value smoothly without re-asking.',
-      `Current stage: ${stage}.`,
+      'HUMAN CONSULTANT RULES:',
+      '1. First briefly acknowledge what the customer just confirmed (e.g. "जी, तीन एडल्ट और एक लाख रुपये का बजट नोट कर लिया है।"), then ask ONLY ONE next missing question.',
+      '2. NEVER jump to flight/hotel booking questions ("book kar dein?") before destination, travellers, days/dates, budget, and hotel category are confirmed and packages explained.',
+      '3. Keep hotelName and hotelCategory SEPARATE. A star rating like "7 Star" is hotelCategory, NEVER hotelName.',
+      '4. If a phone transcript word is ambiguous or sounds like a misheard STT error (such as "Star Utsav" resembling "7 Star" or an unknown hotel), DO NOT assume it is a confirmed hotel or auto-convert it; set needsClarification=true and politely ask one clarification question.',
+      '5. NEVER invent availability, flight prices, hotel names, dates, or departure cities.',
+      '6. If the customer corrects an earlier value, update it smoothly and move forward.',
+      '7. NEVER re-ask any field already present in CONFIRMED REQUIREMENTS.',
+      `Current stage: ${stage}. STT Confidence: ${confidence === null ? 'unavailable' : confidence.toFixed(2)}.`,
       `Known CRM customer: ${contact ? `${contact.name} (${contact.leadStatus})` : 'New caller'}.`,
-      `Collected requirements: ${JSON.stringify(reqs)}.`,
-      'ONLY quote verified packages from this list (never invent prices or hotels):',
-      pkgContext || 'No exact package match yet; ask clarifying details or offer a human specialist.',
+      `CONFIRMED REQUIREMENTS: ${JSON.stringify(reqs)}.`,
+      `MISSING CORE REQUIREMENTS: ${missingFields.join(', ') || 'none'}.`,
+      `UNCERTAIN / AMBIGUOUS STT SIGNALS: ${uncertainEntities.length > 0 ? JSON.stringify(uncertainEntities) : 'none'}.`,
+      'ONLY reference verified packages from this list:',
+      pkgContext || 'No exact package match yet; clarify requirements or offer a human specialist.',
     ].join('\n');
   }
 
@@ -921,40 +1407,78 @@ export class VoiceAiEngineService {
     reqs: Record<string, unknown>,
     packages: TravelPackage[],
     offerWhatsApp: boolean,
+    prevReqs: Record<string, unknown> = {},
   ): string {
     const isGu = lang === 'gu' || lang === 'gu-en';
     const isHi = lang === 'hi' || lang === 'hi-en';
 
+    const ackPartsHi: string[] = [];
+    const ackPartsGu: string[] = [];
+    const ackPartsEn: string[] = [];
+    if (reqs.departureCity && reqs.departureCity !== prevReqs.departureCity) {
+      ackPartsHi.push(`${reqs.departureCity} से`);
+      ackPartsGu.push(`${reqs.departureCity} થી`);
+      ackPartsEn.push(`departing from ${reqs.departureCity}`);
+    }
+    if (reqs.destination && reqs.destination !== prevReqs.destination) {
+      ackPartsHi.push(`${reqs.destination} की ट्रिप`);
+      ackPartsGu.push(`${reqs.destination} ની ટ્રિપ`);
+      ackPartsEn.push(`${reqs.destination} trip`);
+    }
+    if (typeof reqs.adults === 'number' && reqs.adults !== prevReqs.adults) {
+      ackPartsHi.push(`${reqs.adults} एडल्ट`);
+      ackPartsGu.push(`${reqs.adults} એડલ્ટ`);
+      ackPartsEn.push(`${reqs.adults} adults`);
+    }
+    if (typeof reqs.budget === 'number' && reqs.budget !== prevReqs.budget) {
+      const formattedBudget = Number(reqs.budget).toLocaleString('en-IN');
+      ackPartsHi.push(`${formattedBudget} रुपये का बजट`);
+      ackPartsGu.push(`${formattedBudget} રૂપિયાનું બજેટ`);
+      ackPartsEn.push(`budget of ${reqs.budgetCurrency || 'INR'} ${formattedBudget}`);
+    }
+    if (typeof reqs.hotelCategory === 'string' && reqs.hotelCategory !== prevReqs.hotelCategory) {
+      ackPartsHi.push(`${reqs.hotelCategory} होटल कैटेगरी`);
+      ackPartsGu.push(`${reqs.hotelCategory} હોટલ કેટેગરી`);
+      ackPartsEn.push(`${reqs.hotelCategory} hotel category`);
+    } else if (typeof reqs.hotelName === 'string' && reqs.hotelName !== prevReqs.hotelName) {
+      ackPartsHi.push(`${reqs.hotelName} होटल`);
+      ackPartsGu.push(`${reqs.hotelName} હોટલ`);
+      ackPartsEn.push(`${reqs.hotelName} hotel`);
+    }
+
+    const ackHi = ackPartsHi.length > 0 ? `जी, ${ackPartsHi.join(' और ')} नोट कर लिया है। ` : '';
+    const ackGu = ackPartsGu.length > 0 ? `જી, ${ackPartsGu.join(' અને ')} નોંધી લીધું છે. ` : '';
+    const ackEn = ackPartsEn.length > 0 ? `Got it, I have noted ${ackPartsEn.join(' and ')}. ` : '';
+
     if (!reqs.destination) {
-      if (isGu) return 'Namaste! Jainam Tours & Travellers ma tamaru swagat chhe. Tamne kya destination par jawanu plan chhe?';
-      if (isHi) return 'Namaste! Jainam Tours & Travellers mein aapka swagat hai. Aap kis destination par jaana chahte hain?';
-      return 'Thank you for calling Jainam Tours & Travellers. Which destination are you planning to visit?';
+      if (isGu) return `${ackGu || 'નમસ્તે! જૈનમ ટુર્સ એન્ડ ટ્રાવેલ્સમાં આપનું સ્વાગત છે. '}તમે કયા ડેસ્ટિનેશન પર જવાનો પ્લાન કરી રહ્યા છો?`;
+      if (isHi) return `${ackHi || 'नमस्ते! जैनम टूर्स एंड ट्रैवल्स में आपका स्वागत है। '}आप किस डेस्टिनेशन पर जाने का प्लान कर रहे हैं?`;
+      return `${ackEn || 'Thank you for calling Jainam Tours & Travellers. '}Which destination are you planning to visit?`;
     }
 
     if (!reqs.days) {
-      const dateAck = reqs.travelStartDate ? ` for ${reqs.travelStartDate}` : '';
-      if (isGu) return `Bahuj saras, ${reqs.destination}${reqs.travelStartDate ? ` (${reqs.travelStartDate})` : ''}! Tamne ketla divas ni trip plan karvi chhe?`;
-      if (isHi) return `Bahut badhiya, ${reqs.destination}${reqs.travelStartDate ? ` (${reqs.travelStartDate})` : ''}! Aap kitne din ki trip plan kar rahe hain?`;
-      return `Lovely, ${reqs.destination}${dateAck}! How many days are you planning for your trip?`;
+      if (isGu) return `${ackGu}તમે ${reqs.destination} માં કેટલા દિવસની ટ્રિપ પ્લાન કરી રહ્યા છો?`;
+      if (isHi) return `${ackHi}आप ${reqs.destination} में कितने दिन का ट्रिप प्लान कर रहे हैं?`;
+      return `${ackEn}How many days are you planning for your ${reqs.destination} trip?`;
     }
 
-    if (!reqs.adults) {
-      if (isGu) return 'Tamari sathe ketla loko (adults ane children) travel karwana chhe?';
-      if (isHi) return 'Aapke saath kitne log travel karne wale hain?';
-      return 'How many travellers will be joining the trip?';
+    if (!reqs.adults && !reqs.totalTravellers) {
+      if (isGu) return `${ackGu}તમારી સાથે કેટલા એડલ્ટ્સ અને બાળકો ટ્રાવેલ કરવાના છે?`;
+      if (isHi) return `${ackHi}आपके साथ कितने एडल्ट और बच्चे ट्रैवल करने वाले हैं?`;
+      return `${ackEn}How many travellers will be joining the trip?`;
     }
 
     if (!reqs.budget) {
-      if (isGu) return 'Tamaru per person budget ketlu rakhwu chhe?';
-      if (isHi) return 'Aapka per person budget lagbhag kitna hai?';
-      return 'What is your approximate budget per person?';
+      if (isGu) return `${ackGu}તમારું અંદાજિત બજેટ કેટલું રાખ્યું છે?`;
+      if (isHi) return `${ackHi}आपका अनुमानित बजट लगभग कितना है?`;
+      return `${ackEn}What is your approximate budget?`;
     }
 
     if (offerWhatsApp && packages.length > 0) {
       const p = packages[0];
-      if (isGu) return `Perfect! Hu ${p.name} package ni full details tamara WhatsApp par mokli rahyo chhu ane tamari booking inquiry confirm kari chhe.`;
-      if (isHi) return `Perfect! Main ${p.name} package ki poori details aapke WhatsApp par bhej raha hoon aur aapki booking inquiry confirm kar di hai.`;
-      return `Perfect! I am sending the full details of ${p.name} to your WhatsApp right now and have noted your booking inquiry.`;
+      if (isGu) return `ચોક્કસ! હું ${p.name} પેકેજની વિગતો તમારા WhatsApp પર મોકલી રહ્યો છું.`;
+      if (isHi) return `जी बिल्कुल! मैं ${p.name} पैकेज की पूरी जानकारी आपके WhatsApp पर भेज रहा हूँ।`;
+      return `Perfect! I can share the full details of ${p.name} on your WhatsApp. Shall I send it now?`;
     }
 
     if (packages.length > 0) {
@@ -962,10 +1486,18 @@ export class VoiceAiEngineService {
       const highlights = Array.isArray(p.itinerary) && p.itinerary.length > 0
         ? p.itinerary.slice(0, 2).map((d: { title?: string }) => d.title).filter(Boolean).join(', ')
         : p.description?.slice(0, 90) || '';
-      return `For ${p.destination}, we have our popular ${p.name} package for ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. It includes ${p.hotelCategory || 'comfortable'} hotel stay${p.meals ? ` with ${p.meals}` : ''}${highlights ? `, covering ${highlights}` : ''}. Would you like me to confirm this package and share the full itinerary on your WhatsApp?`;
+      if (isHi) {
+        return `${ackHi}${p.destination} के लिए हमारा ${p.name} (${p.duration}) पैकेज ${p.currency} ${p.pricePerPerson} प्रति व्यक्ति से शुरू होता है, जिसमें ${p.hotelCategory || 'आरामदायक'} होटल शामिल है। क्या मैं इसकी पूरी डिटेल्स आपके WhatsApp पर भेज दूँ?`;
+      }
+      if (isGu) {
+        return `${ackGu}${p.destination} માટે અમારું ${p.name} (${p.duration}) પેકેજ ${p.currency} ${p.pricePerPerson} પ્રતિ વ્યક્તિથી શરૂ થાય છે. શું હું આની સંપૂર્ણ વિગતો તમારા WhatsApp પર મોકલું?`;
+      }
+      return `${ackEn}For ${p.destination}, we have our ${p.name} package for ${p.duration}, starting at ${p.currency} ${p.pricePerPerson} per person. It includes ${p.hotelCategory || 'comfortable'} hotel stay${p.meals ? ` with ${p.meals}` : ''}${highlights ? `, covering ${highlights}` : ''}. Would you like me to share the itinerary on WhatsApp?`;
     }
 
-    return `I have noted your requirements for ${reqs.destination}. Let me connect you with our travel specialist for a custom quote.`;
+    if (isHi) return `${ackHi}मैंने आपकी सभी डिटेल्स नोट कर ली हैं। क्या आप चाहेंगे कि हमारे ट्रैवल स्पेशलिस्ट आपको कस्टम पैकेज विकल्प शेयर करें?`;
+    if (isGu) return `${ackGu}મેં તમારી બધી વિગતો નોંધી લીધી છે. શું અમારા ટ્રાવેલ સ્પેશિયાલિસ્ટ તમને કસ્ટમ પેકેજ વિકલ્પો મોકલે?`;
+    return `${ackEn}I have noted your requirements for ${reqs.destination}. Would you like our travel specialist to share custom options with you?`;
   }
 
   private async processBdeTurn(

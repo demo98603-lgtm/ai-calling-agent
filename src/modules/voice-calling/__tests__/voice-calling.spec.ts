@@ -2050,4 +2050,433 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       }
     });
   });
+
+  describe('Phase 15 - STT Preservation, Hindi/Gujarati Parsing, Disambiguation & Human-Level Travel Conversation', () => {
+    const createHarness = (geminiGenerate?: jest.Mock) => {
+      const callRows: any[] = [];
+      const transcriptRows: any[] = [];
+      const settingsRows: any[] = [
+        {
+          id: 'set-p15',
+          agentName: 'Aarav',
+          greetingMessage: 'Namaste, thank you for calling Jainam Tours & Travellers.',
+          provider: 'twilio',
+          speakingSpeed: 1.0,
+          workingHoursStart: '09:00',
+          workingHoursEnd: '21:00',
+          timezone: 'Asia/Kolkata',
+          extraConfig: {
+            personaMode: 'travel_consultant',
+            sarvamModel: 'bulbul:v3',
+            sarvamSpeaker: 'priya',
+          },
+        },
+      ];
+      const contactRows: any[] = [];
+
+      const packagesService = {
+        list: jest.fn(async ({ destination }: { destination?: string } = {}) => {
+          const catalog = [
+            {
+              id: 'pkg-goa-1',
+              packageCode: 'GOA-4D',
+              name: 'Goa Beach Escape',
+              destination: 'Goa',
+              duration: '4 Days / 3 Nights',
+              pricePerPerson: 18000,
+              startingPrice: 18000,
+              currency: 'INR',
+              hotelCategory: '4 star',
+              category: 'Family Packages',
+              itinerary: [{ title: 'North Goa Beaches' }],
+            },
+            {
+              id: 'pkg-manali-1',
+              packageCode: 'MAN-5D',
+              name: 'Manali Snow Retreat',
+              destination: 'Manali',
+              duration: '5 Days / 4 Nights',
+              pricePerPerson: 22000,
+              startingPrice: 22000,
+              currency: 'INR',
+              hotelCategory: '4 star',
+              category: 'Family Packages',
+              itinerary: [{ title: 'Solang Valley' }],
+            },
+          ];
+          if (destination) {
+            const matched = catalog.filter((p) => p.destination.toLowerCase() === destination.toLowerCase());
+            return { items: matched };
+          }
+          return { items: catalog };
+        }),
+        findById: jest.fn(),
+      };
+
+      const geminiService = geminiGenerate ? { generateResponse: geminiGenerate } : undefined;
+      const aiEngine = new VoiceAiEngineService(packagesService as never, geminiService as never);
+
+      const contactsSvc = {
+        list: jest.fn(async ({ search }: { search?: string } = {}) => ({
+          items: search
+            ? contactRows.filter(
+                (c) => String(c.whatsappNumber || '').includes(search) || String(c.phoneE164 || '').includes(search),
+              )
+            : contactRows,
+        })),
+        findById: jest.fn(async (id: string) => contactRows.find((c) => c.id === id) || null),
+        findAllByPhone: jest.fn(async (phone: string) => contactRows.filter((c) => c.whatsappNumber === phone)),
+        findByPhone: jest.fn(async (phone: string) => contactRows.find((c) => c.whatsappNumber === phone) || null),
+        create: jest.fn(async (dto: Record<string, unknown>) => {
+          const created = { id: `cnt-${contactRows.length + 1}`, whatsappNumber: dto.whatsappNumber, ...dto };
+          contactRows.push(created);
+          return created;
+        }),
+        update: jest.fn(async (id: string, dto: Record<string, unknown>) => {
+          const row = contactRows.find((c) => c.id === id);
+          if (row) Object.assign(row, dto);
+          return row;
+        }),
+      };
+
+      const callRepo = createMockRepo(callRows);
+      const transcriptRepo = createMockRepo(transcriptRows);
+      const settingsRepo = createMockRepo(settingsRows);
+      const followUpsSvc = { create: jest.fn(async (dto: Record<string, unknown>) => ({ id: 'fu-1', ...dto })) };
+
+      const svc = new VoiceCallingService(
+        callRepo as never,
+        transcriptRepo as never,
+        settingsRepo as never,
+        createMockRepo() as never,
+        createMockRepo() as never,
+        new BolnaVoiceProvider(),
+        new TwilioVoiceProvider(),
+        new PlivoVoiceProvider(),
+        aiEngine,
+        contactsSvc as never,
+        followUpsSvc as never,
+        packagesService as never,
+      );
+
+      return { svc, aiEngine, callRepo, transcriptRepo, callRows, transcriptRows, contactRows, settingsRows };
+    };
+
+    it('Scenario 1: extracts Devanagari "तीन एडल्ट!" accurately, preserves verbatim transcript, and avoids repeating adults question', async () => {
+      const { svc, callRepo, transcriptRepo } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-1',
+        fromPhone: '+919876543210',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'तीन एडल्ट!', 0.91);
+      expect(res.turn.extractedRequirements.adults).toBe(3);
+      expect(res.turn.extractedRequirements.totalTravellers).toBe(3);
+      expect(['hi', 'hi-en']).toContain(res.turn.detectedLanguage);
+      expect(res.turn.replyText).toMatch(/3\s*एडल्ट|तीन/);
+      expect(res.turn.replyText).not.toMatch(/कितने एडल्ट/);
+
+      const savedTranscripts = await transcriptRepo.find({ where: { callId: call.id } });
+      const customerTranscript = savedTranscripts.find((t: any) => t.speaker === 'customer');
+      expect(customerTranscript?.text).toBe('तीन एडल्ट!');
+      expect(customerTranscript?.confidence).toBe(0.91);
+      const savedCall = await callRepo.findOne({ where: { id: call.id } });
+      expect(savedCall?.intelligenceData?.sttAudit?.[0]).toMatchObject({
+        rawSttText: 'तीन एडल्ट!',
+        confidence: 0.91,
+        confidenceAvailable: true,
+        needsClarification: false,
+      });
+    });
+
+    it('Scenario 2: extracts "सात स्टार होटल चाहिए" as hotelCategory="7 star" without inventing hotelName', async () => {
+      const { svc, contactRows } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-2',
+        fromPhone: '+919876543211',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'सात स्टार होटल चाहिए', 0.88);
+      expect(res.turn.extractedRequirements.hotelCategory).toBe('7 star');
+      expect(res.turn.extractedRequirements.hotelName ?? null).toBeNull();
+      expect(res.turn.needsClarification).toBe(false);
+      expect(res.turn.replyText).toMatch(/7\s*star/i);
+      expect(contactRows[0]?.hotelPreference).toBe('7 star');
+    });
+
+    it('Scenario 3: flags ambiguous "Star Utsav hotel" for clarification, never guesses 7-star or jumps to flight booking, and stores null confidence when omitted', async () => {
+      const { svc, callRepo, transcriptRepo } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-3',
+        fromPhone: '+919876543212',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'Star Utsav hotel', null);
+      expect(res.turn.needsClarification).toBe(true);
+      expect(res.turn.uncertainEntities?.[0]).toMatchObject({
+        field: 'hotel',
+        rawPhrase: 'Star Utsav',
+      });
+      expect(res.turn.extractedRequirements.hotelName ?? null).toBeNull();
+      expect(res.turn.extractedRequirements.hotelCategory ?? null).toBeNull();
+      expect(res.turn.replyText).not.toMatch(/Rajkot|Goa|flight|book kar/i);
+      expect(res.turn.replyText).toMatch(/seven-star|sevan star|7 star|ख़ास होटल|खास होटल|होटल का नाम/i);
+
+      const savedTranscripts = await transcriptRepo.find({ where: { callId: call.id } });
+      const savedCustomer = savedTranscripts.find((t: any) => t.speaker === 'customer');
+      expect(savedCustomer?.text).toBe('Star Utsav hotel');
+      expect(savedCustomer?.confidence).toBeNull();
+      const savedCall = await callRepo.findOne({ where: { id: call.id } });
+      expect(savedCall?.intelligenceData?.sttAudit?.[0]).toMatchObject({
+        rawSttText: 'Star Utsav hotel',
+        confidence: null,
+        confidenceAvailable: false,
+        needsClarification: true,
+      });
+    });
+
+    it('Scenario 4: extracts Devanagari budget "मेरा बजट एक लाख रुपये है" as 100000 INR', async () => {
+      const { svc, contactRows, transcriptRepo } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-4',
+        fromPhone: '+919876543213',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'मेरा बजट एक लाख रुपये है', 0.9);
+      expect(res.turn.extractedRequirements.budget).toBe(100000);
+      expect(res.turn.extractedRequirements.budgetCurrency).toBe('INR');
+      const savedTranscripts = await transcriptRepo.find({ where: { callId: call.id } });
+      expect(savedTranscripts.find((t: any) => t.speaker === 'customer')?.text).toBe('मेरा बजट एक लाख रुपये है');
+      expect(contactRows[0]?.budget).toBe(100000);
+      expect(res.turn.replyText).toMatch(/1,00,000|बजट/);
+    });
+
+    it('Scenario 5: extracts "राजकोट से गोवा जाना है" cleanly into departureCity and destination without re-asking either', async () => {
+      const { svc, contactRows } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-5',
+        fromPhone: '+919876543214',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'राजकोट से गोवा जाना है', 0.92);
+      expect(res.turn.extractedRequirements.departureCity).toBe('Rajkot');
+      expect(res.turn.extractedRequirements.destination).toBe('Goa');
+      expect(contactRows[0]?.destination).toBe('Goa');
+      expect(contactRows[0]?.specialRequirements).toContain('Departure: Rajkot');
+      expect(res.turn.replyText).toContain('Rajkot');
+      expect(res.turn.replyText).toContain('Goa');
+      expect(res.turn.replyText).not.toMatch(/किस डेस्टिनेशन/);
+    });
+
+    it('Scenario 6: handles Gujarati/English mixed speech and replies in Gujarati without re-asking shared slots', async () => {
+      const { svc, contactRows } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-6',
+        fromPhone: '+919876543215',
+      });
+
+      const res = await svc.processCustomerUtterance(call.id, 'રાજકોટ થી ગોવા જવું છે, budget 1.5 lakh, 2 એડલ્ટ', 0.89);
+      expect(res.turn.extractedRequirements.departureCity).toBe('Rajkot');
+      expect(res.turn.extractedRequirements.destination).toBe('Goa');
+      expect(res.turn.extractedRequirements.budget).toBe(150000);
+      expect(res.turn.extractedRequirements.adults).toBe(2);
+      expect(['gu', 'gu-en']).toContain(res.turn.detectedLanguage);
+      expect(res.turn.replyText).toMatch(/[\u0A80-\u0AFF]/);
+      expect(res.turn.replyText).not.toMatch(/કયા ડેસ્ટિનેશન/);
+      expect(contactRows[0]?.destination).toBe('Goa');
+      expect(contactRows[0]?.budget).toBe(150000);
+    });
+
+    it('Scenario 7: handles customer correcting an earlier answer cleanly ("गोवा नहीं मनाली जाना है, 2 नहीं 4 एडल्ट")', async () => {
+      const { svc, contactRows } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-7',
+        fromPhone: '+919876543216',
+      });
+
+      await svc.processCustomerUtterance(call.id, 'गोवा जाना है, 2 एडल्ट, 4 स्टार होटल', 0.9);
+      const t2 = await svc.processCustomerUtterance(call.id, 'नहीं गोवा नहीं मनाली जाना है, और 2 नहीं 4 एडल्ट हैं', 0.9);
+
+      expect(t2.turn.extractedRequirements.destination).toBe('Manali');
+      expect(t2.turn.extractedRequirements.adults).toBe(4);
+      expect(contactRows[0]?.destination).toBe('Manali');
+      expect(contactRows[0]?.adults).toBe(4);
+      expect(t2.turn.replyText).toContain('Manali');
+      expect(t2.turn.replyText).not.toMatch(/Goa/);
+    });
+
+    it('Scenario 8: handles vague hotel phrase and low STT confidence (<0.65) without fabricating or saving uncertain values', async () => {
+      const { svc } = createHarness();
+      const callA = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-8A',
+        fromPhone: '+919876543217',
+      });
+      const vagueRes = await svc.processCustomerUtterance(callA.id, 'कोई अच्छा सा होटल चलेगा', 0.88);
+      expect(vagueRes.turn.extractedRequirements.hotelName ?? null).toBeNull();
+
+      const callB = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-8B',
+        fromPhone: '+919876543218',
+      });
+      const lowConfRes = await svc.processCustomerUtterance(callB.id, 'Kutch resort', 0.42);
+      expect(lowConfRes.turn.needsClarification).toBe(true);
+      expect(lowConfRes.turn.uncertainEntities?.some((e) => e.field === 'speech')).toBe(true);
+      expect(lowConfRes.turn.extractedRequirements.hotelName ?? null).toBeNull();
+      expect(lowConfRes.turn.replyText).toMatch(/फिर से|दोबारा|repeat|clarity/i);
+    });
+
+    it('Scenario 9: handles same information repeated differently without re-asking already captured slots', async () => {
+      const { svc } = createHarness();
+      const call = await svc.handleInboundCall({
+        provider: 'twilio',
+        providerCallId: 'CA-P15-9',
+        fromPhone: '+919876543219',
+      });
+
+      const t1 = await svc.processCustomerUtterance(call.id, 'Goa 3 adults', 0.94);
+      expect(t1.turn.extractedRequirements.destination).toBe('Goa');
+      expect(t1.turn.extractedRequirements.adults).toBe(3);
+
+      const t2 = await svc.processCustomerUtterance(call.id, 'हम तीन लोग हैं गोवा ट्रिप के लिए', 0.91);
+      expect(t2.turn.extractedRequirements.destination).toBe('Goa');
+      expect(t2.turn.extractedRequirements.adults).toBe(3);
+      expect(t2.turn.replyText).toMatch(/कितने दिन|ट्रिप प्लान/i);
+      expect(t2.turn.replyText).not.toMatch(/किस डेस्टिनेशन|कितने एडल्ट/);
+    });
+
+    it('Scenario 10: supports structured Gemini JSON updates, blocks premature booking jumps, and aligns Twilio Gather + Sarvam script', async () => {
+      const prevGeminiKey = process.env.GEMINI_API_KEY;
+      const prevSarvamKey = process.env.SARVAM_API_KEY;
+      const prevBaseUrl = process.env.PUBLIC_BASE_URL;
+      const origFetch = global.fetch;
+
+      try {
+        process.env.GEMINI_API_KEY = 'test-gemini-p15';
+        const geminiMock = jest
+          .fn()
+          // Turn 1: Gemini hallucinates a premature booking jump while core details are missing -> guard blocks & replaces it
+          .mockResolvedValueOnce({
+            text: JSON.stringify({
+              replyText: 'Star Utsav hotel ke sath Rajkot se Goa ki flight book kar dein?',
+              confirmedUpdates: { hotelName: '7 Star' },
+              needsClarification: false,
+            }),
+          })
+          // Turn 2: Customer interrupts and updates requirements -> structured confirmedUpdates merge cleanly
+          .mockResolvedValueOnce({
+            text: JSON.stringify({
+              replyText: 'जी, दुबई के 6 दिन और 2,00,000 रुपये का बजट नोट कर लिया है। आप किस होटल कैटेगरी को पसंद करेंगे?',
+              confirmedUpdates: { destination: 'Dubai', days: 6, budget: 200000 },
+              needsClarification: false,
+            }),
+          });
+
+        const { svc, contactRows } = createHarness(geminiMock);
+        const call = await svc.handleInboundCall({
+          provider: 'twilio',
+          providerCallId: 'CA-P15-10A',
+          fromPhone: '+919876543220',
+        });
+
+        const t1 = await svc.processCustomerUtterance(call.id, 'गोवा जाना है', 0.93);
+        expect(t1.turn.replyText).not.toMatch(/Star Utsav|book kar/i);
+        expect(t1.turn.extractedRequirements.hotelName ?? null).toBeNull();
+        expect(t1.turn.extractedRequirements.hotelCategory).toBe('7 star');
+
+        const t2 = await svc.processCustomerUtterance(call.id, 'अरे रुको, गोवा नहीं दुबई 6 दिन और बजट दो लाख कर दो', 0.93);
+        expect(t2.turn.extractedRequirements.destination).toBe('Dubai');
+        expect(t2.turn.extractedRequirements.days).toBe(6);
+        expect(t2.turn.extractedRequirements.budget).toBe(200000);
+        expect(contactRows[0]?.destination).toBe('Dubai');
+
+        // Verify Gemini was asked for application/json
+        expect(geminiMock.mock.calls[0][0].responseMimeType).toBe('application/json');
+
+        // Controller webhook check: outbound Hindi call Turn 0 language + non-deprecated <Gather> + omitted Confidence -> null
+        process.env.SARVAM_API_KEY = 'test-sarvam-p15';
+        process.env.PUBLIC_BASE_URL = 'https://example.test';
+        delete process.env.GEMINI_API_KEY;
+        const sarvamLangCalls: string[] = [];
+        global.fetch = jest.fn(async (_url: unknown, init?: { body?: string }) => {
+          const parsed = JSON.parse(String(init?.body || '{}')) as { target_language_code?: string };
+          if (parsed.target_language_code) sarvamLangCalls.push(parsed.target_language_code);
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ audios: [Buffer.from('RIFFdemo').toString('base64')] }),
+          } as Response;
+        }) as never;
+
+        const wHarness = createHarness();
+        const outboundCall = await wHarness.svc.handleInboundCall({
+          provider: 'twilio',
+          providerCallId: 'CA-P15-OUT',
+          fromPhone: '+919876543221',
+        });
+        await wHarness.callRepo.save({ ...outboundCall, language: 'hi' });
+        const controller = new VoiceCallingController(wHarness.svc as never, {} as never);
+        const mkRes = () => {
+          const out: { body?: string } = {};
+          const res = {
+            status: () => res,
+            type: () => res,
+            send: (b: string) => {
+              out.body = b;
+              return out;
+            },
+          };
+          return { res, out };
+        };
+
+        // Turn 0 on Hindi call emits language="hi-IN", experimental_conversations, domain hints, no enhanced="true"
+        const turn0 = mkRes();
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-P15-OUT', CallStatus: 'in-progress', SpeechResult: '' },
+          { query: {} } as never,
+          turn0.res as never,
+        );
+        expect(turn0.out.body).toContain('language="hi-IN"');
+        expect(turn0.out.body).toContain('speechModel="experimental_conversations"');
+        expect(turn0.out.body).toContain('hints="');
+        expect(turn0.out.body).not.toContain('enhanced="true"');
+        expect(turn0.out.body).not.toContain('phone_call');
+
+        // Turn 1 with omitted Confidence preserves null confidence and aligns Sarvam TTS language to hi-IN
+        const turn1 = mkRes();
+        await controller.handleProviderWebhook(
+          'twilio',
+          { 'x-twilio-signature': 'sig' },
+          { CallSid: 'CA-P15-OUT', CallStatus: 'in-progress', SpeechResult: 'सात स्टार होटल चाहिए', From: '+919876543221' },
+          { query: {} } as never,
+          turn1.res as never,
+        );
+        expect(sarvamLangCalls).toContain('hi-IN');
+        const wTranscripts = await wHarness.transcriptRepo.find({ where: { callId: outboundCall.id } });
+        const savedTx = wTranscripts.find((t: any) => t.speaker === 'customer');
+        expect(savedTx?.text).toBe('सात स्टार होटल चाहिए');
+        expect(savedTx?.confidence).toBeNull();
+        const wCall = await wHarness.callRepo.findOne({ where: { id: outboundCall.id } });
+        expect(wCall?.intelligenceData?.sttAudit?.[0]?.confidence).toBeNull();
+      } finally {
+        global.fetch = origFetch;
+        if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevGeminiKey;
+        if (prevSarvamKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevSarvamKey;
+        if (prevBaseUrl === undefined) delete process.env.PUBLIC_BASE_URL;
+        else process.env.PUBLIC_BASE_URL = prevBaseUrl;
+      }
+    });
+  });
 });

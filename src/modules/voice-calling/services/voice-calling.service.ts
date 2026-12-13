@@ -55,6 +55,7 @@ export interface VoiceLatencySample {
   callSid: string;
   turnNumber: number;
   sttDurationMs: number;
+  sttSource?: string;
   geminiFirstTokenMs: number | null;
   geminiDurationMs: number;
   ttsFirstAudioMs: number | null;
@@ -222,6 +223,11 @@ export class VoiceCallingService {
     return matches[0] || null;
   }
 
+  async findCallByProviderCallId(providerCallId: string): Promise<VoiceCall | null> {
+    if (!providerCallId) return null;
+    return this.callRepo.findOne({ where: { providerCallId } });
+  }
+
   async handleInboundCall(payload: {
     provider: VoiceProvider;
     providerCallId: string;
@@ -363,7 +369,7 @@ export class VoiceCallingService {
   async processCustomerUtterance(
     callId: string,
     utterance: string,
-    confidence = 0.95,
+    confidence: number | null = null,
     options?: { deferCrmSync?: boolean },
   ) {
     return this.withCallLock(callId, async () => {
@@ -377,7 +383,7 @@ export class VoiceCallingService {
         this.getOrCreateSettings().catch(() => null),
       ]);
 
-      const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings });
+      const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings, confidence });
 
       call.language = turn.detectedLanguage;
       call.conversationStage = turn.nextStage;
@@ -419,6 +425,8 @@ export class VoiceCallingService {
           reqs.children ||
           reqs.totalTravellers ||
           reqs.rooms ||
+          reqs.hotelCategory ||
+          reqs.hotelName ||
           reqs.hotelPreference ||
           reqs.transportPreference ||
           reqs.flightRequirements ||
@@ -432,15 +440,29 @@ export class VoiceCallingService {
           turn.optOutRequested,
       );
 
-      if (hasCrmSignal && options?.deferCrmSync) {
-        call.intelligenceData = {
-          ...(call.intelligenceData || {}),
-          crmSync: { status: 'pending', updatedAt: new Date().toISOString() },
-        };
-      }
+      const validConfidence = typeof confidence === 'number' && Number.isFinite(confidence) ? confidence : null;
+      const prevIntel = (call.intelligenceData || {}) as Record<string, any>;
+      const prevSttAudit = Array.isArray(prevIntel.sttAudit) ? prevIntel.sttAudit : [];
+      const sttAuditEntry = {
+        rawSttText: turn.rawTranscript ?? utterance,
+        normalizedText: turn.normalizedTranscript ?? utterance,
+        confidence: validConfidence,
+        confidenceAvailable: validConfidence !== null,
+        uncertainEntities: Array.isArray(turn.uncertainEntities) ? turn.uncertainEntities : [],
+        needsClarification: Boolean(turn.needsClarification),
+        detectedLanguage: turn.detectedLanguage,
+        recordedAt: new Date().toISOString(),
+      };
+      call.intelligenceData = {
+        ...prevIntel,
+        sttAudit: [...prevSttAudit.slice(-19), sttAuditEntry],
+        ...(hasCrmSignal && options?.deferCrmSync
+          ? { crmSync: { status: 'pending', updatedAt: new Date().toISOString() } }
+          : {}),
+      };
 
       await Promise.all([
-        this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, confidence),
+        this.appendTranscript(callId, 'customer', utterance, call.language, call.conversationStage, validConfidence),
         this.callRepo.save(call),
       ]);
       await this.appendTranscript(callId, 'ai', turn.replyText, turn.detectedLanguage, turn.nextStage);
@@ -481,6 +503,8 @@ export class VoiceCallingService {
   ): string | undefined {
     const tagEntries: Array<[string, string | undefined]> = [
       ['Departure', typeof reqs.departureCity === 'string' ? reqs.departureCity : undefined],
+      ['Hotel Category', typeof reqs.hotelCategory === 'string' ? reqs.hotelCategory : undefined],
+      ['Hotel Name', typeof reqs.hotelName === 'string' ? reqs.hotelName : undefined],
       ['Flights', typeof reqs.flightRequirements === 'string' ? reqs.flightRequirements : undefined],
       ['Trip Type', typeof reqs.tripType === 'string' ? reqs.tripType : undefined],
       ['Total Travellers', typeof reqs.totalTravellers === 'number' ? String(reqs.totalTravellers) : undefined],
@@ -590,7 +614,12 @@ export class VoiceCallingService {
             rooms: typeof reqs.rooms === 'number' ? reqs.rooms : undefined,
             budget: typeof reqs.budget === 'number' ? reqs.budget : undefined,
             currency: (reqs.budgetCurrency as string) || undefined,
-            hotelPreference: (reqs.hotelPreference as string) || undefined,
+            hotelPreference:
+              (reqs.hotelCategory && reqs.hotelName
+                ? `${reqs.hotelCategory} (${reqs.hotelName})`
+                : (reqs.hotelCategory as string) ||
+                  (reqs.hotelName as string) ||
+                  (reqs.hotelPreference as string)) || undefined,
             transportPreference: (reqs.transportPreference as string) || undefined,
             specialRequirements,
             leadStatus:
@@ -702,7 +731,14 @@ export class VoiceCallingService {
           rooms: typeof reqs.rooms === 'number' ? reqs.rooms : existing.rooms ?? undefined,
           budget: typeof reqs.budget === 'number' ? reqs.budget : existing.budget ?? undefined,
           currency: (reqs.budgetCurrency as string) || existing.currency || undefined,
-          hotelPreference: (reqs.hotelPreference as string) || existing.hotelPreference || undefined,
+          hotelPreference:
+            (reqs.hotelCategory && reqs.hotelName
+              ? `${reqs.hotelCategory} (${reqs.hotelName})`
+              : (reqs.hotelCategory as string) ||
+                (reqs.hotelName as string) ||
+                (reqs.hotelPreference as string)) ||
+            existing.hotelPreference ||
+            undefined,
           transportPreference: (reqs.transportPreference as string) || existing.transportPreference || undefined,
           specialRequirements: specialRequirements ?? existing.specialRequirements ?? undefined,
           lastContactAt: new Date().toISOString(),
@@ -1648,7 +1684,7 @@ ${transcriptText}`;
     text: string,
     language: string,
     stage: string,
-    confidence?: number,
+    confidence?: number | null,
   ) {
     const row = this.transcriptRepo.create({
       callId,

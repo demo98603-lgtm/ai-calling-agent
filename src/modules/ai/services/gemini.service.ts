@@ -16,6 +16,8 @@ export interface GeminiGenerateOptions {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  responseMimeType?: 'application/json' | 'text/plain';
+  responseJsonSchema?: Record<string, unknown>;
 }
 
 export interface GeminiResponse {
@@ -104,23 +106,24 @@ export class GeminiService {
       throw new Error('Gemini API key is not configured');
     }
 
-    const rawRequested = (options.model || '').replace(/^models\//, '').trim();
-    // Normalize deprecated, legacy, or invalid model names
-    const primaryModel =
-      !rawRequested ||
+    const rawRequested = (options.model || process.env.GEMINI_MODEL || '').replace(/^models\//, '').trim();
+    const isDeprecatedRequested =
       rawRequested === 'gemini-flash-lite-latest' ||
       rawRequested === 'gemini-3.5-flash-lite' ||
-      rawRequested === 'gemini-1.5-flash-8b'
-        ? 'gemini-2.0-flash'
-        : rawRequested;
+      rawRequested === 'gemini-1.5-flash-8b';
+    const hasExplicitModel = Boolean(rawRequested) && !isDeprecatedRequested;
 
     const cachedWorking = this.lastWorkingRoute.get(apiKey);
     const dynamicModels = cachedWorking ? [] : await this.getSupportedModels(apiKey);
+    const preferredDiscovered = [...dynamicModels].sort((a, b) => {
+      const score = (m: string) => (m.includes('2.5-flash') ? 0 : m.includes('2.0-flash') ? 1 : m.includes('flash') ? 2 : 3);
+      return score(a) - score(b);
+    });
     const candidateModels = Array.from(
       new Set([
         ...(cachedWorking ? [cachedWorking.model] : []),
-        primaryModel,
-        ...dynamicModels,
+        ...(hasExplicitModel ? [rawRequested] : []),
+        ...preferredDiscovered,
         'gemini-2.5-flash',
         'gemini-2.0-flash',
         'gemini-1.5-flash',
@@ -170,13 +173,21 @@ export class GeminiService {
       parts: currentParts,
     });
 
+    const generationConfig: Record<string, unknown> = {
+      temperature,
+      maxOutputTokens,
+      topP: 0.95,
+    };
+    if (options.responseMimeType) {
+      generationConfig.responseMimeType = options.responseMimeType;
+    }
+    if (options.responseJsonSchema) {
+      generationConfig.responseSchema = options.responseJsonSchema;
+    }
+
     const requestBody: Record<string, unknown> = {
       contents,
-      generationConfig: {
-        temperature,
-        maxOutputTokens,
-        topP: 0.95,
-      },
+      generationConfig,
     };
 
     if (options.systemPrompt?.trim()) {

@@ -33,6 +33,14 @@ export interface CallDetailsPayload {
     recommendedPackageIds?: string[];
     intelligenceData?: {
       crmSync?: { status?: string; attempts?: number; lastError?: string | null; updatedAt?: string };
+      sttAudit?: Array<{
+        rawSttText?: string;
+        normalizedText?: string;
+        confidence?: number | null;
+        confidenceAvailable?: boolean;
+        needsClarification?: boolean;
+        uncertainEntities?: Array<{ field?: string; rawPhrase?: string; possibleInterpretation?: string; reason?: string }>;
+      }>;
     } | null;
     startedAt?: string | null;
     answeredAt?: string | null;
@@ -464,7 +472,8 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                   ? `${req.budgetCurrency || 'INR'} ${Number(req.budget).toLocaleString()}${req.budgetType ? ` (${String(req.budgetType).replace('_', ' ')})` : ''}`
                   : 'Not Provided'}
               </div>
-              <div><strong>Hotel Pref:</strong> {valOrNotProvided(req.hotelCategory || req.hotelPreference)}</div>
+              <div><strong>Hotel Category:</strong> {valOrNotProvided(req.hotelCategory || req.hotelPreference)}</div>
+              <div><strong>Hotel Name:</strong> {valOrNotProvided(req.hotelName)}</div>
               <div><strong>Transport:</strong> {valOrNotProvided(req.transportPreference)}</div>
               <div><strong>Flights:</strong> {valOrNotProvided(req.flightRequirements)}</div>
               <div><strong>Special Requests:</strong> {valOrNotProvided(req.specialRequests)}</div>
@@ -477,6 +486,36 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 )}
               </div>
             </div>
+            {Array.isArray(call.intelligenceData?.sttAudit) &&
+              call.intelligenceData.sttAudit.some((entry) => entry.needsClarification) && (
+                <div
+                  style={{
+                    marginTop: 10,
+                    padding: '6px 10px',
+                    borderRadius: 6,
+                    background: '#fffbeb',
+                    border: '1px solid #fde68a',
+                    fontSize: 11,
+                    color: '#92400e',
+                  }}
+                >
+                  <strong>Speech Clarification Logged:</strong>{' '}
+                  {call.intelligenceData.sttAudit
+                    .filter((entry) => entry.needsClarification)
+                    .map((entry) => {
+                      const phrases = (entry.uncertainEntities || [])
+                        .map((u) => `"${u.rawPhrase || ''}"`)
+                        .filter(Boolean)
+                        .join(', ');
+                      const confText =
+                        entry.confidenceAvailable && typeof entry.confidence === 'number'
+                          ? ` (confidence ${(entry.confidence * 100).toFixed(0)}%)`
+                          : ' (confidence n/a)';
+                      return `${phrases || `"${entry.rawSttText || ''}"`}${confText}`;
+                    })
+                    .join(' | ')}
+                </div>
+              )}
           </div>
 
           {/* Live Conversation Transcript */}

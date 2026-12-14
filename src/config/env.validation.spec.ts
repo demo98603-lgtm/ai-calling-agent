@@ -1166,3 +1166,33 @@ describe('validateEnv pre-egress hook and browser session knobs', () => {
     );
   });
 });
+
+describe('validateEnv SQLite backup knobs', () => {
+  it('validates SQLITE_BACKUP_ENABLED as strict true/false boolean', () => {
+    for (const ok of [undefined, '', '   ', 'true', 'false']) {
+      expect(() => validateEnv({ SQLITE_BACKUP_ENABLED: ok })).not.toThrow();
+    }
+    for (const bad of ['1', '0', 'yes', 'TRUE', 'False', ' false ']) {
+      expect(() => validateEnv({ SQLITE_BACKUP_ENABLED: bad })).toThrow(
+        /SQLITE_BACKUP_ENABLED must be "true" or "false"/,
+      );
+    }
+  });
+
+  it('validates SQLITE_BACKUP_KEEP_COUNT and SQLITE_BACKUP_INTERVAL_HOURS', () => {
+    for (const ok of [undefined, '', '1', '2', '24']) {
+      expect(() => validateEnv({ SQLITE_BACKUP_KEEP_COUNT: ok, SQLITE_BACKUP_INTERVAL_HOURS: ok })).not.toThrow();
+    }
+    for (const bad of ['0', '-1', 'abc', '2h']) {
+      expect(() => validateEnv({ SQLITE_BACKUP_KEEP_COUNT: bad })).toThrow(
+        /SQLITE_BACKUP_KEEP_COUNT must be a positive integer/,
+      );
+      expect(() => validateEnv({ SQLITE_BACKUP_INTERVAL_HOURS: bad })).toThrow(
+        /SQLITE_BACKUP_INTERVAL_HOURS must be a positive integer/,
+      );
+    }
+    expect(() => validateEnv({ SQLITE_BACKUP_INTERVAL_HOURS: '597' })).toThrow(
+      /SQLITE_BACKUP_INTERVAL_HOURS must not exceed 596 hours/,
+    );
+  });
+});

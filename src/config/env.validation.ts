@@ -529,8 +529,22 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'WEBHOOK_WORKER_CONCURRENCY',
     'INGRESS_WORKER_CONCURRENCY',
     'DASHBOARD_SESSION_TTL_MS',
+    'SQLITE_BACKUP_INTERVAL_HOURS',
+    'SQLITE_BACKUP_KEEP_COUNT',
   ]) {
     checkPositiveInt(key);
+  }
+
+  const maxSqliteBackupHours = Math.floor(MAX_TIMER_MS / 3_600_000);
+  const rawSqliteBackupHours = str('SQLITE_BACKUP_INTERVAL_HOURS');
+  if (
+    rawSqliteBackupHours !== undefined &&
+    DECIMAL_INTEGER.test(rawSqliteBackupHours) &&
+    Number(rawSqliteBackupHours) > maxSqliteBackupHours
+  ) {
+    errors.push(
+      `SQLITE_BACKUP_INTERVAL_HOURS must not exceed ${maxSqliteBackupHours} hours (got "${rawSqliteBackupHours}"): Node's timers overflow above ${MAX_TIMER_MS} ms`,
+    );
   }
 
   // Browser session TTL bounds match resolveBrowserSessionTtlMs so an out-of-range setting fails
@@ -784,6 +798,9 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'DASHBOARD_SESSION_COOKIE_SECURE',
     // `=== 'true'` in the SSRF guard: a typo keeps redirects refused when the operator allowed them.
     'WEBHOOK_SSRF_REDIRECTS',
+    // `!== 'false'` in SqliteBackupService: a typo silently keeps scheduled backups running when
+    // the operator tried to disable them on a constrained disk volume.
+    'SQLITE_BACKUP_ENABLED',
     // DELIBERATELY NOT LISTED. `MCP_READONLY` is read `!== 'false'` and mcp.server.spec.ts asserts
     // that `yes` keeps it read-only — a tolerance the repo tests on purpose. `PUPPETEER_HEADLESS` is
     // read `!== 'false'` and `new` is a real Puppeteer value that works today. Both fail toward the

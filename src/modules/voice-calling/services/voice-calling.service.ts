@@ -436,7 +436,15 @@ export class VoiceCallingService {
         this.getOrCreateSettings().catch(() => null),
       ]);
 
-      const turn = await this.aiEngine.processTurn({ call, utterance, history, contact, settings, confidence });
+      const turn = await this.aiEngine.processTurn({
+        call,
+        utterance,
+        history,
+        contact,
+        settings,
+        confidence,
+        sttLanguageCode: options?.sttMeta?.detectedLanguageCode ?? null,
+      });
 
       call.language = turn.detectedLanguage;
       call.conversationStage = turn.nextStage;

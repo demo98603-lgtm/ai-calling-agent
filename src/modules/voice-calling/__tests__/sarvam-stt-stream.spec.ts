@@ -1694,9 +1694,9 @@ describe('Phase 16 - Sarvam Saaras V4 STT & Twilio Media Streams Suite (Mocked /
           streamSid: 'MZ-ECHO-GUARD-1',
         });
 
-        // Tuned VAD defaults reduce false noise triggers
-        expect(sarvamEntry.url).toContain('silence_duration_ms=750');
-        expect(sarvamEntry.url).toContain('min_speech_duration_ms=300');
+        // Tuned VAD defaults reduce false noise triggers while keeping turn-taking responsive
+        expect(sarvamEntry.url).toContain('silence_duration_ms=550');
+        expect(sarvamEntry.url).toContain('min_speech_duration_ms=250');
         expect(sarvamEntry.url).toContain('threshold=0.65');
 
         // Stream start marks call in_progress
@@ -1726,6 +1726,23 @@ describe('Phase 16 - Sarvam Saaras V4 STT & Twilio Media Streams Suite (Mocked /
         await flushTurns();
         const turnsAfter = (await harness.transcriptRepo.find({ where: { callId: call.id } })).length;
         expect(turnsAfter).toBe(turnsBefore);
+
+        // Hinglish question "Aapke paas kaunsa kaunsa plan hai? Hello." detects Hindi (hi-en) and answers with plans
+        sarvamEntry.ws.emitJson({
+          event: 'transcript.final',
+          transcript: 'Aapke paas kaunsa kaunsa plan hai? Hello.',
+          language_code: 'en-IN',
+          utterance_idx: 100,
+        });
+        await flushTurns();
+        const afterPlanQ = await harness.callRepo.findOne({ where: { id: call.id } });
+        expect(afterPlanQ.language).toBe('hi-en');
+        const aiReplyRows = (await harness.transcriptRepo.find({ where: { callId: call.id } })).filter(
+          (t: any) => t.speaker === 'ai',
+        );
+        const latestAiReply = aiReplyRows[aiReplyRows.length - 1]?.text || '';
+        expect(latestAiReply).toContain('टूर प्लान');
+        expect(latestAiReply).not.toContain('बजट नोट कर लिया');
       } finally {
         if (prevProvider === undefined) delete process.env.VOICE_STT_PROVIDER;
         else process.env.VOICE_STT_PROVIDER = prevProvider;

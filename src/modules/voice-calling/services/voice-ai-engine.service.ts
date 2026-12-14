@@ -16,6 +16,7 @@ export interface VoiceTurnInput {
   contact?: CrmContact | null;
   settings?: VoiceAgentSettings | null;
   confidence?: number | null;
+  sttLanguageCode?: string | null;
 }
 
 export interface UncertainSpeechEntity {
@@ -65,7 +66,11 @@ export class VoiceAiEngineService {
     @Optional() private readonly aiSettingsService?: AiSettingsService,
   ) {}
 
-  detectLanguage(text: string, fallback: SupportedVoiceLanguage = 'en'): SupportedVoiceLanguage {
+  detectLanguage(
+    text: string,
+    fallback: SupportedVoiceLanguage = 'en',
+    sttLanguageCode?: string | null,
+  ): SupportedVoiceLanguage {
     const t = text.trim();
     if (!t) return fallback;
     // Arabic script
@@ -81,22 +86,36 @@ export class VoiceAiEngineService {
     // Romanized Gujarati / Hindi cues
     const lower = t.toLowerCase();
     if (
-      /\b(kem cho|maja ma|ketla|tamare|amare|mari|tamaru|bhai|chhe|su|kyare|samay|nathi|karvi|karvu|mokli|tamara|hu|divas|ketlu|rajkot thi|ahmedabad thi|surat thi|javu|jawanu)\b/.test(
+      /\b(kem cho|maja ma|ketla|ketli|tamare|tamne|amare|mane|mari|tamaru|bhai|chhe|su|kyare|kayo|kaya|samay|nathi|karvi|karvu|mokli|tamara|hu|divas|ketlu|rajkot thi|ahmedabad thi|surat thi|javu|jawanu|batavo|aapsho)\b/.test(
         lower,
       )
     ) {
       return 'gu-en';
     }
     if (
-      /\b(namaste|kaise|kitna|kitne|kahan|chahiye|batao|haan|nahi|theek|samajh|baad|kal|kare|mera|hume|hamara|mujhe|aap|ek|teen|saat|paanch|lakh|hajar|hazaar|rupaye|rupya|jana|jaana|se\s+goa|hotel)\b/.test(
+      /\b(namaste|kaise|kitna|kitne|kitni|kahan|kaha|chahiye|chahie|batao|bataiye|bata|sakte|dikhao|haan|nahi|theek|samajh|baad|kal|kare|mera|hume|hamara|humko|hamko|mujhe|aap|aapke|paas|kaunsa|kaunse|kaunsi|konsa|konse|kya|hai|hain|mein|tarikh|dinon|liye|ek|teen|saat|paanch|lakh|hajar|hazaar|rupaye|rupya|jana|jaana|se\s+goa|hotel)\b/.test(
         lower,
       )
     ) {
       return 'hi-en';
     }
+    const sttHint = String(sttLanguageCode || '').trim().toLowerCase();
+    if (sttHint.startsWith('gu')) return 'gu-en';
+    if (sttHint.startsWith('hi')) return 'hi-en';
+    if (sttHint.startsWith('ar')) return 'ar';
     return fallback === 'gu' || fallback === 'hi' || fallback === 'ar' || fallback === 'gu-en' || fallback === 'hi-en'
       ? fallback
       : 'en';
+  }
+
+  private isGeneralPlanOrPackageQuestion(text: string): boolean {
+    const lower = text.trim().toLowerCase();
+    if (!lower) return false;
+    return (
+      /\b(kaunsa|kaunse|kaunsi|konsa|konse|kayo|kaya|which|what|kya kya|list|available|show|batao|bataiye|batavo)\b/.test(
+        lower,
+      ) && /\b(plans?|packages?|tours?|trips?|destinations?|options?|itinerary)\b/.test(lower)
+    );
   }
 
   isJarvisBdeMode(settings?: VoiceAgentSettings | null, utterance = '', existingReqs: Record<string, unknown> = {}): boolean {
@@ -1077,10 +1096,10 @@ export class VoiceAiEngineService {
   }
 
   async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
-    const { call, utterance, history, contact, settings, confidence = null } = input;
+    const { call, utterance, history, contact, settings, confidence = null, sttLanguageCode = null } = input;
     const rawTranscript = utterance;
     const normalizedTranscript = this.normalizeSpokenNumbers(rawTranscript);
-    const detectedLanguage = this.detectLanguage(rawTranscript, call.language);
+    const detectedLanguage = this.detectLanguage(rawTranscript, call.language, sttLanguageCode);
 
     if (this.isJarvisBdeMode(settings, rawTranscript, call.extractedRequirements || {})) {
       const bdeOut = await this.processBdeTurn({ ...input, settings }, detectedLanguage);
@@ -1100,7 +1119,9 @@ export class VoiceAiEngineService {
       ...(contact?.adults ? { adults: contact.adults } : {}),
     };
     const ambiguity = this.detectSpeechAmbiguity(rawTranscript, normalizedTranscript, confidence);
+    const turnOnlyReqs = this.extractRequirementsFromText(rawTranscript, {}, history, confidence);
     const mergedReqs = this.extractRequirementsFromText(rawTranscript, baseExisting, history, confidence);
+    const isPackageQuestion = !turnOnlyReqs.destination && this.isGeneralPlanOrPackageQuestion(rawTranscript);
 
     const ending = this.detectCallEndingIntent(rawTranscript, history);
     const handover = this.detectHandoverTrigger(rawTranscript);
@@ -1132,7 +1153,10 @@ export class VoiceAiEngineService {
       };
     }
 
-    const packages = await this.searchMatchingPackages(mergedReqs);
+    const packages =
+      isPackageQuestion && !turnOnlyReqs.destination
+        ? (await this.packagesService.list({ activeOnly: true, take: 5 })).items
+        : await this.searchMatchingPackages(mergedReqs);
 
     if (handover.trigger) {
       const handoverText = this.preventRepetition(
@@ -1208,6 +1232,7 @@ export class VoiceAiEngineService {
           history,
           ambiguity.uncertainEntities,
           confidence,
+          isPackageQuestion,
         );
         const geminiRes = await this.geminiService.generateResponse({
           apiKey,
@@ -1217,9 +1242,9 @@ export class VoiceAiEngineService {
             text: h.text,
           })),
           message: rawTranscript,
-          temperature: 0.35,
-          maxTokens: 260,
-          timeoutMs: 3800,
+          temperature: 0.25,
+          maxTokens: 200,
+          timeoutMs: 3200,
           responseMimeType: 'application/json',
         });
         if (geminiRes.text?.trim()) {
@@ -1276,6 +1301,7 @@ export class VoiceAiEngineService {
       packages,
       offerWhatsAppShare,
       baseExisting,
+      isPackageQuestion,
     );
     const replyText = this.preventRepetition(rawDeterministic, history, detectedLanguage, undefined, mergedReqs);
     return {
@@ -1360,6 +1386,7 @@ export class VoiceAiEngineService {
     history: VoiceCallTranscript[] = [],
     uncertainEntities: UncertainSpeechEntity[] = [],
     confidence: number | null = null,
+    isPackageQuestion = false,
   ): string {
     const pkgContext = packages
       .map(
@@ -1385,7 +1412,10 @@ export class VoiceAiEngineService {
         ? 'Greeting was already spoken earlier. NEVER repeat greetings or echo earlier phrasing.'
         : 'Keep opening warm and brief.',
       'HUMAN CONSULTANT RULES:',
-      '1. First briefly acknowledge what the customer just confirmed (e.g. "जी, तीन एडल्ट और एक लाख रुपये का बजट नोट कर लिया है।"), then ask ONLY ONE next missing question.',
+      '1. Answer the customer\'s direct question FIRST using the verified packages below. If the customer just shared new details, briefly acknowledge ONLY those new details, then ask ONLY ONE next missing question. NEVER pretend old CRM profile details were newly stated in this turn.',
+      isPackageQuestion
+        ? '1b. The customer is asking what plans/packages are available right now — list 2-3 verified package options below clearly with destination/duration/starting price, then ask which destination they prefer.'
+        : '1b. Keep replies crisp (1-2 short natural sentences) with no unnecessary filler.',
       '2. NEVER jump to flight/hotel booking questions ("book kar dein?") before destination, travellers, days/dates, budget, and hotel category are confirmed and packages explained.',
       '3. Keep hotelName and hotelCategory SEPARATE. A star rating like "7 Star" is hotelCategory, NEVER hotelName.',
       '4. If a phone transcript word is ambiguous or sounds like a misheard STT error (such as "Star Utsav" resembling "7 Star" or an unknown hotel), DO NOT assume it is a confirmed hotel or auto-convert it; set needsClarification=true and politely ask one clarification question.',
@@ -1408,9 +1438,24 @@ export class VoiceAiEngineService {
     packages: TravelPackage[],
     offerWhatsApp: boolean,
     prevReqs: Record<string, unknown> = {},
+    isPackageQuestion = false,
   ): string {
     const isGu = lang === 'gu' || lang === 'gu-en';
     const isHi = lang === 'hi' || lang === 'hi-en';
+
+    if (isPackageQuestion && packages.length > 0) {
+      const top = packages
+        .slice(0, 3)
+        .map((p) => `${p.name} (${p.destination}, ${p.duration}, ${p.currency} ${p.pricePerPerson})`)
+        .join('; ');
+      if (isGu) {
+        return `અમારી પાસે આ મુખ્ય ટૂર પેકેજ ઉપલબ્ધ છે: ${top}. તમને કયું ડેસ્ટિનેશન વધુ પસંદ છે?`;
+      }
+      if (isHi) {
+        return `हमारे पास ये मुख्य टूर प्लान उपलब्ध हैं: ${top}। इनमें से आप किस डेस्टिनेशन के लिए प्लान देख रहे हैं?`;
+      }
+      return `We currently offer these tour plans: ${top}. Which destination would you like to explore?`;
+    }
 
     const ackPartsHi: string[] = [];
     const ackPartsGu: string[] = [];

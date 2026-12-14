@@ -872,8 +872,8 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
     url.searchParams.set('stream_type', 'fast');
     url.searchParams.set('encoding', encoding);
     url.searchParams.set('sample_rate', String(sampleRate));
-    url.searchParams.set('silence_duration_ms', String(options.silenceDurationMs ?? 750));
-    url.searchParams.set('min_speech_duration_ms', String(options.minSpeechDurationMs ?? 300));
+    url.searchParams.set('silence_duration_ms', String(options.silenceDurationMs ?? 550));
+    url.searchParams.set('min_speech_duration_ms', String(options.minSpeechDurationMs ?? 250));
     url.searchParams.set('threshold', String(options.threshold ?? 0.65));
 
     const cleanKeyterms = (options.keyterms || JAINAM_TRAVEL_KEYTERMS)
@@ -937,6 +937,7 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
     let openSettled = false;
     let speechEndMono: number | null = null;
     let firstAudioSentMono: number | null = null;
+    let lastAudioSentMono: number | null = null;
     let currentPartials: SarvamPartialTranscriptEvent[] = [];
     let sessionEstimatedSeconds = 0;
     let sessionDbLeaseReserved = reservation.grantedSeconds;
@@ -1037,7 +1038,9 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
           return false;
         }
 
-        if (firstAudioSentMono === null) firstAudioSentMono = performance.now();
+        const nowAudioMono = performance.now();
+        if (firstAudioSentMono === null) firstAudioSentMono = nowAudioMono;
+        lastAudioSentMono = nowAudioMono;
         sessionUnflushed += chunkSec;
         sessionEstimatedSeconds += chunkSec;
         this.sessionUnflushedSeconds.set(sessionId, sessionUnflushed);
@@ -1161,7 +1164,7 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
               speechEndMono = null;
               return;
             }
-            const refMono = speechEndMono ?? firstAudioSentMono ?? performance.now();
+            const refMono = speechEndMono ?? lastAudioSentMono ?? firstAudioSentMono ?? performance.now();
             const processingLatencyMs = Math.max(0, Math.round((performance.now() - refMono) * 100) / 100);
             const rawConf = payload.confidence;
             const confidence =
@@ -1183,6 +1186,7 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
               : [];
             speechEndMono = null;
             firstAudioSentMono = null;
+            lastAudioSentMono = null;
 
             callbacks.onFinalTranscript?.({
               text: finalText,

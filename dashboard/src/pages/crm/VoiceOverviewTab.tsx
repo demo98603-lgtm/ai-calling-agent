@@ -15,6 +15,7 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import { TagBadgeList, TagFilterBar, type VoiceTagItem } from './VoiceTagManager';
 
 interface ProviderHealth {
   ok: boolean;
@@ -63,6 +64,8 @@ interface OverviewData {
     startedAt?: string | null;
     durationSeconds: number;
     status: string;
+    tags?: VoiceTagItem[];
+    contactTags?: VoiceTagItem[];
   }>;
   recentQualifiedLeads: Array<{
     id: string;
@@ -96,6 +99,7 @@ interface OverviewData {
 }
 
 interface Props {
+  availableTags?: VoiceTagItem[];
   onOpenCallDetails: (id: string) => void;
   onNavigateTab: (tab: 'live' | 'history') => void;
 }
@@ -107,7 +111,7 @@ const formatDuration = (sec: number) => {
   return `${m}m ${s}s`;
 };
 
-export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigateTab }) => {
+export const VoiceOverviewTab: React.FC<Props> = ({ availableTags = [], onOpenCallDetails, onNavigateTab }) => {
   const [range, setRange] = useState('7d');
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
@@ -119,6 +123,8 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
   const [lastUpdated, setLastUpdated] = useState<string>('');
   const [recentSearch, setRecentSearch] = useState('');
   const [recentStatus, setRecentStatus] = useState('all');
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'any' | 'all'>('any');
 
   const fetchOverview = async () => {
     setLoading(true);
@@ -127,6 +133,10 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
       const qs = new URLSearchParams({ range });
       if (range === 'custom' && customStart) qs.set('startDate', customStart);
       if (range === 'custom' && customEnd) qs.set('endDate', customEnd);
+      if (selectedTagIds.length > 0) {
+        qs.set('tagIds', selectedTagIds.join(','));
+        qs.set('tagMatch', tagMatchMode);
+      }
 
       const [ovRes, healthRes] = await Promise.all([
         fetch(`/api/voice/overview?${qs.toString()}`, { credentials: 'include' }),
@@ -416,6 +426,17 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
             </button>
           </div>
         </div>
+        {availableTags.length > 0 && (
+          <div style={{ marginBottom: 10 }}>
+            <TagFilterBar
+              availableTags={availableTags}
+              selectedTagIds={selectedTagIds}
+              matchMode={tagMatchMode}
+              onChangeTags={setSelectedTagIds}
+              onChangeMatchMode={setTagMatchMode}
+            />
+          </div>
+        )}
 
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
@@ -425,6 +446,7 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
                 <th style={{ padding: 10 }}>Phone</th>
                 <th style={{ padding: 10 }}>Direction</th>
                 <th style={{ padding: 10 }}>Language</th>
+                <th style={{ padding: 10 }}>Tags</th>
                 <th style={{ padding: 10 }}>Duration</th>
                 <th style={{ padding: 10 }}>Status</th>
                 <th style={{ padding: 10 }}>Action</th>
@@ -433,7 +455,7 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
             <tbody>
               {filteredRecentCalls.length === 0 ? (
                 <tr>
-                  <td colSpan={7} style={{ padding: 16, textAlign: 'center', color: '#64748b' }}>
+                  <td colSpan={8} style={{ padding: 16, textAlign: 'center', color: '#64748b' }}>
                     No recent calls found.
                   </td>
                 </tr>
@@ -444,6 +466,9 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
                     <td style={{ padding: 10 }}>{c.phoneNumber}</td>
                     <td style={{ padding: 10 }}>{c.direction}</td>
                     <td style={{ padding: 10 }}>{c.language}</td>
+                    <td style={{ padding: 10 }}>
+                      <TagBadgeList tags={c.tags} contactTags={c.contactTags} maxVisible={2} />
+                    </td>
                     <td style={{ padding: 10 }}>{formatDuration(c.durationSeconds)}</td>
                     <td style={{ padding: 10 }}>{c.status}</td>
                     <td style={{ padding: 10 }}>

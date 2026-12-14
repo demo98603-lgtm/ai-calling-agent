@@ -10,6 +10,7 @@ import {
   User,
   X,
 } from 'lucide-react';
+import { RecordTagEditor, useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
 export interface CallDetailsPayload {
   call: {
@@ -27,6 +28,8 @@ export interface CallDetailsPayload {
     durationSeconds: number;
     summary?: string | null;
     outcome?: string | null;
+    employeeNotes?: string | null;
+    archivedAt?: string | null;
     recordingUrl?: string | null;
     whatsappShared?: boolean;
     extractedRequirements?: Record<string, unknown>;
@@ -67,6 +70,8 @@ export interface CallDetailsPayload {
     assignedAgentId?: string | null;
     assignedEmployeeId?: string | null;
   } | null;
+  tags?: VoiceTagItem[];
+  contactTags?: VoiceTagItem[];
   agentName?: string;
   providerStatus?: {
     gemini: boolean;
@@ -80,6 +85,8 @@ interface VoiceCallDetailsModalProps {
   onClose: () => void;
   onRefresh: () => void;
   onActionComplete: (msg: string) => void;
+  availableTags?: VoiceTagItem[];
+  onTagsChanged?: () => void;
 }
 
 const STAGES = [
@@ -111,11 +118,27 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
   onClose,
   onRefresh,
   onActionComplete,
+  availableTags = [],
+  onTagsChanged,
 }) => {
   const { call, transcripts, crmContact, agentName, providerStatus } = data;
+  const { canWrite } = useVoiceRolePermissions();
   const [simText, setSimText] = useState('');
   const [busy, setBusy] = useState(false);
+  const [editOpen, setEditOpen] = useState(false);
+  const [editOutcome, setEditOutcome] = useState(call.outcome || '');
+  const [editNotes, setEditNotes] = useState(call.employeeNotes || '');
+  const [editSummary, setEditSummary] = useState(call.summary || '');
+  const [editAgentId, setEditAgentId] = useState(call.assignedEmployeeId || '');
+  const [editError, setEditError] = useState<string | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setEditOutcome(call.outcome || '');
+    setEditNotes(call.employeeNotes || '');
+    setEditSummary(call.summary || '');
+    setEditAgentId(call.assignedEmployeeId || '');
+  }, [call.id, call.outcome, call.employeeNotes, call.summary, call.assignedEmployeeId]);
 
   const isLive = ['queued', 'initiated', 'ringing', 'answered', 'in_progress', 'transferring'].includes(
     call.status,
@@ -145,6 +168,68 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
         onRefresh();
       } else {
         onActionComplete('Failed to end call.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveMetadata = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setEditError(null);
+    try {
+      const payload: Record<string, string | null> = {
+        employeeNotes: editNotes.trim() || null,
+        summary: editSummary.trim() || null,
+        assignedEmployeeId: editAgentId.trim() || null,
+      };
+      if (editOutcome.trim()) {
+        payload.outcome = editOutcome.trim();
+      }
+      const res = await fetch(`/api/voice/calls/${call.id}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setEditError(Array.isArray(body.message) ? body.message.join(', ') : body.message || 'Failed to update call metadata.');
+        return;
+      }
+      setEditOpen(false);
+      onActionComplete('Call metadata updated.');
+      onRefresh();
+    } catch {
+      setEditError('Failed to update call metadata.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleArchiveToggle = async () => {
+    if (busy) return;
+    const isArchived = Boolean(call.archivedAt);
+    const msg = isArchived
+      ? `Restore archived call with ${call.customerName || call.phoneNumber} back to active lists?`
+      : `Archive call with ${call.customerName || call.phoneNumber}? (Reversible: transcript & CRM links are preserved and can be restored anytime.)`;
+    if (!window.confirm(msg)) return;
+    setBusy(true);
+    try {
+      const action = isArchived ? 'restore' : 'archive';
+      const res = await fetch(`/api/voice/calls/${call.id}/${action}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'OpenWA-Dashboard' },
+      });
+      if (res.ok) {
+        onActionComplete(isArchived ? 'Call restored.' : 'Call archived (reversible).');
+        onRefresh();
+      } else {
+        const body = await res.json().catch(() => ({}));
+        onActionComplete(body.message || `Failed to ${action} call.`);
       }
     } finally {
       setBusy(false);
@@ -259,6 +344,11 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
               >
                 {call.status.replace(/_/g, ' ')}
               </span>
+              {call.archivedAt && (
+                <span style={{ padding: '2px 8px', borderRadius: 999, fontSize: 11, fontWeight: 600, background: '#fef3c7', color: '#92400e' }}>
+                  Archived
+                </span>
+              )}
             </div>
             <div style={{ fontSize: 13, color: '#64748b', marginTop: 2 }}>
               {call.phoneNumber} • {call.direction.toUpperCase()} • {call.language?.toUpperCase() || 'N/A'} •{' '}
@@ -307,7 +397,7 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 CRM Profile
               </a>
             )}
-            {isLive && (
+            {isLive && canWrite && (
               <>
                 <button
                   onClick={() => void handleTransfer()}
@@ -348,6 +438,50 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 >
                   <PhoneOff size={13} />
                   End Call
+                </button>
+              </>
+            )}
+            {canWrite && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEditOpen((v) => !v)}
+                  disabled={busy}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: '1px solid #cbd5e1',
+                    background: editOpen ? '#eff6ff' : '#fff',
+                    color: '#1e293b',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {editOpen ? 'Cancel Edit' : 'Edit Metadata'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleArchiveToggle()}
+                  disabled={busy}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '6px 12px',
+                    borderRadius: 6,
+                    border: call.archivedAt ? '1px solid #bbf7d0' : '1px solid #fde68a',
+                    background: call.archivedAt ? '#f0fdf4' : '#fffbeb',
+                    color: call.archivedAt ? '#166534' : '#92400e',
+                    fontSize: 12,
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {call.archivedAt ? 'Restore' : 'Archive'}
                 </button>
               </>
             )}
@@ -448,6 +582,121 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 <div><strong>Turn Count:</strong> {transcripts.length}</div>
               </div>
             </div>
+          </div>
+
+          {/* Tags Section (Call Tags & CRM Contact Tags — separate from DND) */}
+          {editOpen && canWrite && (
+            <form
+              onSubmit={(e) => void handleSaveMetadata(e)}
+              style={{ border: '1px solid #bfdbfe', background: '#f8fafc', borderRadius: 10, padding: 14, display: 'grid', gap: 10 }}
+            >
+              <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a' }}>
+                Edit Call Metadata (Original transcripts remain immutable)
+              </div>
+              {editError && (
+                <div style={{ padding: 8, borderRadius: 6, background: '#fef2f2', color: '#b91c1c', fontSize: 12 }}>
+                  {editError}
+                </div>
+              )}
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }}>
+                <label style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>
+                  Outcome
+                  <select
+                    value={editOutcome}
+                    onChange={(e) => setEditOutcome(e.target.value)}
+                    style={{ width: '100%', padding: 7, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff' }}
+                  >
+                    <option value="">-- Keep Unset / No Change --</option>
+                    <option value="Interested – requirement identified">Interested – requirement identified</option>
+                    <option value="Founder / Director discussion requested">Founder / Director discussion requested</option>
+                    <option value="Callback requested">Callback requested</option>
+                    <option value="WhatsApp follow-up requested">WhatsApp follow-up requested</option>
+                    <option value="Busy – follow-up needed">Busy – follow-up needed</option>
+                    <option value="Call ended by customer">Call ended by customer</option>
+                    <option value="Not interested">Not interested</option>
+                    <option value="No requirement currently">No requirement currently</option>
+                    <option value="DND / Opt-out requested">DND / Opt-out requested</option>
+                    <option value="qualified">qualified</option>
+                  </select>
+                </label>
+                <label style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>
+                  Assigned Agent ID
+                  <input
+                    type="text"
+                    maxLength={36}
+                    value={editAgentId}
+                    onChange={(e) => setEditAgentId(e.target.value)}
+                    placeholder="e.g. emp-priya"
+                    style={{ width: '100%', padding: 7, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                  />
+                </label>
+              </div>
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>
+                Requirement Summary
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  value={editSummary}
+                  onChange={(e) => setEditSummary(e.target.value)}
+                  style={{ width: '100%', padding: 7, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                />
+              </label>
+              <label style={{ fontSize: 12, fontWeight: 600, color: '#334155' }}>
+                Internal Employee Notes
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  value={editNotes}
+                  onChange={(e) => setEditNotes(e.target.value)}
+                  style={{ width: '100%', padding: 7, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                />
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => setEditOpen(false)}
+                  style={{ padding: '7px 14px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  style={{ padding: '7px 14px', borderRadius: 6, border: 'none', background: '#2563eb', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                >
+                  {busy ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
+          )}
+          <div style={{ border: '1px solid #e2e8f0', borderRadius: 10, padding: 14, display: 'grid', gap: 12 }}>
+            <RecordTagEditor
+              title="Call Tags"
+              endpointBase={`/api/voice/calls/${call.id}/tags`}
+              tags={data.tags || []}
+              availableTags={availableTags}
+              onUpdated={(_, createdNew) => {
+                if (createdNew) onTagsChanged?.();
+                onRefresh();
+              }}
+              onNotify={onActionComplete}
+            />
+            {crmContact?.id && (
+              <div style={{ borderTop: '1px solid #f1f5f9', paddingTop: 10 }}>
+                <RecordTagEditor
+                  title="CRM Contact Tags"
+                  endpointBase={`/api/voice/contacts/${crmContact.id}/tags`}
+                  tags={data.contactTags || []}
+                  availableTags={availableTags}
+                  onUpdated={(_, createdNew) => {
+                    if (createdNew) onTagsChanged?.();
+                    onRefresh();
+                  }}
+                  onNotify={onActionComplete}
+                />
+              </div>
+            )}
           </div>
 
           {/* D. Travel Requirements */}

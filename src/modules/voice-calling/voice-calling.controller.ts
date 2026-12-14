@@ -1,4 +1,20 @@
-import { Optional, Body, Controller, Get, Headers, Param, Post, Put, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Headers,
+  Optional,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Query,
+  Req,
+  Res,
+  UnauthorizedException,
+} from '@nestjs/common';
 import type { Request, Response } from 'express';
 import * as crypto from 'crypto';
 import { performance } from 'perf_hooks';
@@ -6,6 +22,8 @@ import { ApiTags } from '@nestjs/swagger';
 import { Public, RequireRole } from '../auth/decorators/auth.decorators';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { VoiceCallingService } from './services/voice-calling.service';
+import { VoiceTagsService } from './services/voice-tags.service';
+import { UpdateVoiceCallMetadataDto, UpdateVoiceCampaignDto } from './dto/voice-calling-crud.dto';
 import { SarvamSttService } from './services/sarvam-stt.service';
 import { TWILIO_MEDIA_STREAM_PATH } from './services/twilio-media-stream.bridge';
 import { TwilioVoiceProvider } from './providers/twilio.provider';
@@ -71,6 +89,7 @@ export class VoiceCallingController {
     private readonly voiceService: VoiceCallingService,
     private readonly geminiService: GeminiService,
     @Optional() private readonly sarvamSttService?: SarvamSttService,
+    @Optional() private readonly voiceTagsService?: VoiceTagsService,
   ) {}
 
   private async synthesizeSarvamTts(opts: {
@@ -203,8 +222,10 @@ export class VoiceCallingController {
     @Query('range') range?: string,
     @Query('startDate') startDate?: string,
     @Query('endDate') endDate?: string,
+    @Query('tagIds') tagIds?: string,
+    @Query('tagMatch') tagMatch?: 'any' | 'all',
   ) {
-    return this.voiceService.getOverviewStats({ range, startDate, endDate });
+    return this.voiceService.getOverviewStats({ range, startDate, endDate, tagIds, tagMatch });
   }
 
   @Get('telemetry')
@@ -214,6 +235,7 @@ export class VoiceCallingController {
   }
 
   @Get('reports/summary')
+  @RequireRole(ApiKeyRole.VIEWER)
   async getReportsSummary(
     @Query('range') range?: string,
     @Query('startDate') startDate?: string,
@@ -235,6 +257,7 @@ export class VoiceCallingController {
   }
 
   @Get('reports/export')
+  @RequireRole(ApiKeyRole.VIEWER)
   async exportReports(
     @Res() res: Response,
     @Query('range') range?: string,
@@ -272,6 +295,9 @@ export class VoiceCallingController {
     @Query('sortBy') sortBy?: string,
     @Query('sortOrder') sortOrder?: 'ASC' | 'DESC',
     @Query('search') search?: string,
+    @Query('tagIds') tagIds?: string,
+    @Query('tagMatch') tagMatch?: 'any' | 'all',
+    @Query('includeArchived') includeArchived?: string,
     @Query('take') take?: string,
     @Query('skip') skip?: string,
   ) {
@@ -287,8 +313,11 @@ export class VoiceCallingController {
       sortBy,
       sortOrder,
       search,
-      take: take ? Number(take) : 50,
-      skip: skip ? Number(skip) : 0,
+      tagIds,
+      tagMatch,
+      includeArchived: includeArchived === 'true',
+      take: take !== undefined && Number.isFinite(Number(take)) ? Math.min(200, Math.max(1, Math.trunc(Number(take)))) : 50,
+      skip: skip !== undefined && Number.isFinite(Number(skip)) ? Math.max(0, Math.trunc(Number(skip))) : 0,
     });
   }
 
@@ -302,6 +331,7 @@ export class VoiceCallingController {
     @Query('endDate') endDate?: string,
     @Query('durationFilter') durationFilter?: string,
     @Query('search') search?: string,
+    @Query('includeArchived') includeArchived?: string,
   ) {
     const csv = await this.voiceService.exportCallsCsv({
       status,
@@ -311,6 +341,7 @@ export class VoiceCallingController {
       endDate,
       durationFilter,
       search,
+      includeArchived: includeArchived === 'true',
     });
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="call-history-${new Date().toISOString().slice(0, 10)}.csv"`);
@@ -320,6 +351,24 @@ export class VoiceCallingController {
   @Get('calls/:id')
   async getCallDetails(@Param('id') id: string) {
     return this.voiceService.getCallDetails(id);
+  }
+
+  @Patch('calls/:id')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async updateCallMetadata(@Param('id') id: string, @Body() body: UpdateVoiceCallMetadataDto) {
+    return this.voiceService.updateCallMetadata(id, body);
+  }
+
+  @Post('calls/:id/archive')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async archiveCall(@Param('id') id: string) {
+    return this.voiceService.archiveCall(id);
+  }
+
+  @Post('calls/:id/restore')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async restoreCall(@Param('id') id: string) {
+    return this.voiceService.restoreCall(id);
   }
 
   @Post('calls/outbound')
@@ -528,19 +577,30 @@ export class VoiceCallingController {
   }
 
   @Get('campaigns')
-  async listCampaigns() {
-    return this.voiceService.listCampaigns();
+  async listCampaigns(
+    @Query('status') status?: string,
+    @Query('search') search?: string,
+    @Query('tagIds') tagIds?: string,
+    @Query('tagMatch') tagMatch?: 'any' | 'all',
+  ) {
+    return this.voiceService.listCampaigns({ status, search, tagIds, tagMatch });
   }
 
   @Get('campaigns/:id')
-  async getCampaignDetails(@Param('id') id: string) {
-    return this.voiceService.getCampaignDetails(id);
+  async getCampaignDetails(@Param('id') id: string, @Query('includeArchived') includeArchived?: string) {
+    return this.voiceService.getCampaignDetails(id, { includeArchived: includeArchived === 'true' });
   }
 
   @Post('campaigns')
   @RequireRole(ApiKeyRole.OPERATOR)
   async createCampaign(@Body() body: Partial<VoiceCampaign>) {
     return this.voiceService.createCampaign(body);
+  }
+
+  @Patch('campaigns/:id')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async updateCampaign(@Param('id') id: string, @Body() body: UpdateVoiceCampaignDto) {
+    return this.voiceService.updateCampaign(id, body);
   }
 
   @Post('campaigns/:id/launch')
@@ -571,6 +631,102 @@ export class VoiceCallingController {
   @RequireRole(ApiKeyRole.ADMIN)
   async deleteCampaign(@Param('id') id: string) {
     return this.voiceService.deleteCampaign(id);
+  }
+
+  // ==================== TAG MANAGEMENT & ASSOCIATIONS ====================
+
+  private requireTagsService(): VoiceTagsService {
+    if (!this.voiceTagsService) {
+      throw new BadRequestException('Tag service is unavailable.');
+    }
+    return this.voiceTagsService;
+  }
+
+  @Get('tags')
+  @RequireRole(ApiKeyRole.VIEWER)
+  async listTags() {
+    return this.requireTagsService().listTags();
+  }
+
+  @Post('tags')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async createTag(@Body() body: { name: string; color?: string }) {
+    return this.requireTagsService().createTag(body || ({} as { name: string }));
+  }
+
+  @Patch('tags/:id')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async updateTag(@Param('id') id: string, @Body() body: { name?: string; color?: string }) {
+    return this.requireTagsService().updateTag(id, body || {});
+  }
+
+  @Delete('tags/:id')
+  @RequireRole(ApiKeyRole.ADMIN)
+  async deleteTag(@Param('id') id: string) {
+    return this.requireTagsService().deleteTag(id);
+  }
+
+  @Get('contacts/:contactId/tags')
+  @RequireRole(ApiKeyRole.VIEWER)
+  async getContactTags(@Param('contactId') contactId: string) {
+    return this.requireTagsService().getContactTags(contactId);
+  }
+
+  @Post('contacts/:contactId/tags')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async addContactTag(
+    @Param('contactId') contactId: string,
+    @Body() body: { tagId?: string; name?: string; color?: string },
+  ) {
+    return this.requireTagsService().addContactTag(contactId, body || {});
+  }
+
+  @Delete('contacts/:contactId/tags/:tagId')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async removeContactTag(@Param('contactId') contactId: string, @Param('tagId') tagId: string) {
+    return this.requireTagsService().removeContactTag(contactId, tagId);
+  }
+
+  @Get('calls/:id/tags')
+  @RequireRole(ApiKeyRole.VIEWER)
+  async getCallTags(@Param('id') id: string) {
+    return this.requireTagsService().getCallTags(id);
+  }
+
+  @Post('calls/:id/tags')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async addCallTag(
+    @Param('id') id: string,
+    @Body() body: { tagId?: string; name?: string; color?: string },
+  ) {
+    return this.requireTagsService().addCallTag(id, body || {});
+  }
+
+  @Delete('calls/:id/tags/:tagId')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async removeCallTag(@Param('id') id: string, @Param('tagId') tagId: string) {
+    return this.requireTagsService().removeCallTag(id, tagId);
+  }
+
+  @Get('campaigns/:id/tags')
+  @RequireRole(ApiKeyRole.VIEWER)
+  async getCampaignTags(@Param('id') id: string) {
+    return this.requireTagsService().getCampaignTags(id);
+  }
+
+  @Post('campaigns/:id/tags')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async addCampaignTag(
+    @Param('id') id: string,
+    @Body() body: { tagId?: string; name?: string; color?: string },
+  ) {
+    return this.requireTagsService().addCampaignTag(id, body || {});
+  }
+
+  @Delete('campaigns/:id/tags/:tagId')
+  @RequireRole(ApiKeyRole.OPERATOR)
+  async removeCampaignTag(@Param('id') id: string, @Param('tagId') tagId: string) {
+    return this.requireTagsService().removeCampaignTag(id, tagId);
   }
 
   private resolveTrustedTwilioWebhookUrls(req: Request | undefined, providerName: string): string[] {

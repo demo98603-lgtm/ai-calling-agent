@@ -5,15 +5,7 @@ import { DateTransformer } from '../../../common/transformers/date.transformer';
 export type VoiceProvider = 'bolna' | 'twilio' | 'plivo' | 'custom';
 export type CallDirection = 'inbound' | 'outbound';
 export type VoiceCallStatus =
-  | 'initiated'
-  | 'ringing'
-  | 'in_progress'
-  | 'completed'
-  | 'missed'
-  | 'failed'
-  | 'transferred'
-  | 'no_answer'
-  | 'busy';
+  'initiated' | 'ringing' | 'in_progress' | 'completed' | 'missed' | 'failed' | 'transferred' | 'no_answer' | 'busy';
 
 export type SupportedVoiceLanguage = 'en' | 'hi' | 'gu' | 'ar' | 'gu-en' | 'hi-en';
 
@@ -41,6 +33,7 @@ export type ConversationStage =
 @Index('IDX_voice_calls_crmContactId', ['crmContactId'])
 @Index('IDX_voice_calls_status', ['status'])
 @Index('IDX_voice_calls_campaignId', ['campaignId'])
+@Index('IDX_voice_calls_archivedAt', ['archivedAt'])
 export class VoiceCall {
   @PrimaryGeneratedColumn('uuid')
   id!: string;
@@ -137,6 +130,9 @@ export class VoiceCall {
 
   @Column({ type: jsonColumnType(), nullable: true })
   intelligenceData?: Record<string, unknown> | null;
+
+  @Column({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
+  archivedAt?: Date | null;
 
   @CreateDateColumn({ type: dateColumnType(), nullable: true, transformer: DateTransformer })
   createdAt?: Date | null;

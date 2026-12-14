@@ -1,12 +1,13 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Repository } from 'typeorm';
 import * as crypto from 'crypto';
 import { VoiceCall, VoiceProvider } from '../entities/voice-call.entity';
 import { VoiceCallTranscript } from '../entities/voice-call-transcript.entity';
 import { VoiceAgentSettings } from '../entities/voice-agent-settings.entity';
 import { VoiceCampaign } from '../entities/voice-campaign.entity';
 import { VoiceWebhookLog } from '../entities/voice-webhook-log.entity';
+import { CrmFollowUp } from '../../crm/entities/crm-follow-up.entity';
 import { BolnaVoiceProvider } from '../providers/bolna.provider';
 import { TwilioVoiceProvider } from '../providers/twilio.provider';
 import { PlivoVoiceProvider } from '../providers/plivo.provider';
@@ -20,6 +21,8 @@ import { WhatsAppCloudService } from '../../crm/services/whatsapp-cloud.service'
 import { CrmContact } from '../../crm/entities/crm-contact.entity';
 import { createLogger } from '../../../common/services/logger.service';
 import { resolveSarvamModel, resolveSarvamSpeakerForModel } from '../sarvam-tts.config';
+import { VoiceTagsService, type TagSummaryDto } from './voice-tags.service';
+import { UpdateVoiceCallMetadataDto, UpdateVoiceCampaignDto } from '../dto/voice-calling-crud.dto';
 
 const VALID_HHMM = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
@@ -195,6 +198,7 @@ export class VoiceCallingService {
     private readonly packagesService: TravelPackagesService,
     @Optional() private readonly whatsappCloudService?: WhatsAppCloudService,
     @Optional() private readonly geminiService?: GeminiService,
+    @Optional() private readonly voiceTagsService?: VoiceTagsService,
   ) {}
 
   getProvider(name?: VoiceProvider): IVoiceProvider {
@@ -1019,46 +1023,187 @@ export class VoiceCallingService {
     return { start, end, prevStart, prevEnd };
   }
 
-  async getOverviewStats(filters?: { range?: string; startDate?: string; endDate?: string }) {
+  private parseTagIdsFilter(raw?: string | string[]): string[] {
+    if (!raw) return [];
+    const list = Array.isArray(raw) ? raw : String(raw).split(',');
+    return Array.from(
+      new Set(
+        list
+          .map((t) => String(t || '').trim())
+          .filter((t) => t.length > 0 && /^[A-Za-z0-9_-]{1,64}$/.test(t)),
+      ),
+    ).slice(0, 20);
+  }
+
+  private async attachTagsToCalls<T extends { id: string; crmContactId?: string | null }>(
+    calls: T[],
+  ): Promise<Array<T & { tags: TagSummaryDto[]; contactTags: TagSummaryDto[] }>> {
+    if (calls.length === 0) return [];
+    if (!this.voiceTagsService) {
+      return calls.map((c) => ({ ...c, tags: [], contactTags: [] }));
+    }
+    const callIds = calls.map((c) => c.id);
+    const contactIds = calls.map((c) => c.crmContactId).filter((id): id is string => Boolean(id));
+    const [callTagMap, contactTagMap] = await Promise.all([
+      this.voiceTagsService.getTagsForCalls(callIds).catch(() => new Map<string, TagSummaryDto[]>()),
+      this.voiceTagsService.getTagsForContacts(contactIds).catch(() => new Map<string, TagSummaryDto[]>()),
+    ]);
+    return calls.map((c) => ({
+      ...c,
+      tags: callTagMap.get(c.id) || [],
+      contactTags: c.crmContactId ? contactTagMap.get(c.crmContactId) || [] : [],
+    }));
+  }
+
+  private applyCreatedAtRange(
+    qb: ReturnType<Repository<VoiceCall>['createQueryBuilder']>,
+    alias: string,
+    start: Date,
+    end: Date,
+    isPostgres: boolean,
+  ) {
+    if (isPostgres) {
+      qb.andWhere(`${alias}."createdAt" >= :rangeStart AND ${alias}."createdAt" <= :rangeEnd`, {
+        rangeStart: start,
+        rangeEnd: end,
+      });
+    } else {
+      qb.andWhere(
+        `julianday(${alias}.createdAt) >= julianday(:rangeStartIso) AND julianday(${alias}.createdAt) <= julianday(:rangeEndIso)`,
+        {
+          rangeStartIso: start.toISOString(),
+          rangeEndIso: end.toISOString(),
+        },
+      );
+    }
+  }
+
+  private applyCallTagFilter(
+    qb: ReturnType<Repository<VoiceCall>['createQueryBuilder']>,
+    alias: string,
+    tagIds: string[],
+    tagMatch: 'any' | 'all',
+  ) {
+    if (tagIds.length === 0) return;
+    if (tagMatch === 'all') {
+      tagIds.forEach((tid, idx) => {
+        const pName = `callTagId_${idx}`;
+        qb.andWhere(
+          `(EXISTS (SELECT 1 FROM voice_call_tags vct WHERE vct."callId" = ${alias}.id AND vct."tagId" = :${pName}) OR (${alias}."crmContactId" IS NOT NULL AND EXISTS (SELECT 1 FROM crm_contact_tags cct WHERE cct."contactId" = ${alias}."crmContactId" AND cct."tagId" = :${pName})))`,
+          { [pName]: tid },
+        );
+      });
+    } else {
+      qb.andWhere(
+        `(EXISTS (SELECT 1 FROM voice_call_tags vct WHERE vct."callId" = ${alias}.id AND vct."tagId" IN (:...anyCallTagIds)) OR (${alias}."crmContactId" IS NOT NULL AND EXISTS (SELECT 1 FROM crm_contact_tags cct WHERE cct."contactId" = ${alias}."crmContactId" AND cct."tagId" IN (:...anyCallTagIds))))`,
+        { anyCallTagIds: tagIds },
+      );
+    }
+  }
+
+  async getOverviewStats(filters?: {
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+    tagIds?: string | string[];
+    tagMatch?: 'any' | 'all';
+  }) {
     const { start, end, prevStart, prevEnd } = this.resolveDateRange(filters?.range, filters?.startDate, filters?.endDate);
-    const allCalls = await this.callRepo.find({ order: { startedAt: 'DESC' } });
+    const isPostgres = this.callRepo.manager?.connection?.options?.type === 'postgres';
 
-    const inRange = (c: VoiceCall, s: Date, e: Date) => {
-      const dt = c.startedAt || c.createdAt;
-      if (!dt) return false;
-      const t = new Date(dt).getTime();
-      return t >= s.getTime() && t <= e.getTime();
-    };
+    // Database-side aggregate KPIs over the complete matching dataset (no 2,000-row cap)
+    const aggQb = this.callRepo
+      .createQueryBuilder('c')
+      .select('COUNT(*)', 'total')
+      .addSelect(`SUM(CASE WHEN c."direction" = 'inbound' THEN 1 ELSE 0 END)`, 'inbound')
+      .addSelect(`SUM(CASE WHEN c."direction" = 'outbound' THEN 1 ELSE 0 END)`, 'outbound')
+      .addSelect(
+        `SUM(CASE WHEN (c."answeredAt" IS NOT NULL OR c."status" IN ('completed', 'in_progress')) THEN 1 ELSE 0 END)`,
+        'answered',
+      )
+      .addSelect(`SUM(CASE WHEN c."status" IN ('missed', 'no_answer') THEN 1 ELSE 0 END)`, 'missed')
+      .addSelect(`SUM(CASE WHEN c."status" IN ('failed', 'busy') THEN 1 ELSE 0 END)`, 'failed')
+      .addSelect(`SUM(CASE WHEN c."status" = 'completed' THEN 1 ELSE 0 END)`, 'completed')
+      .addSelect(`SUM(CASE WHEN c."status" = 'transferred' THEN 1 ELSE 0 END)`, 'transferred')
+      .addSelect(`AVG(CASE WHEN c."durationSeconds" > 0 THEN c."durationSeconds" ELSE NULL END)`, 'avgDur')
+      .addSelect(
+        `SUM(CASE WHEN c."crmContactId" IS NOT NULL AND c."extractedRequirements" IS NOT NULL AND c."extractedRequirements" != '{}' AND c."extractedRequirements" != '' THEN 1 ELSE 0 END)`,
+        'qualifiedLeads',
+      )
+      .addSelect(`SUM(CASE WHEN c."bookingId" IS NOT NULL THEN 1 ELSE 0 END)`, 'bookingsGenerated')
+      .addSelect(
+        `SUM(CASE WHEN (c."status" IN ('transferred', 'missed') OR c."followUpId" IS NOT NULL) THEN 1 ELSE 0 END)`,
+        'followUpRequired',
+      )
+      .addSelect(`SUM(CASE WHEN c."durationSeconds" > 0 AND c."durationSeconds" < 60 THEN 1 ELSE 0 END)`, 'under1m')
+      .addSelect(`SUM(CASE WHEN c."durationSeconds" >= 60 AND c."durationSeconds" < 180 THEN 1 ELSE 0 END)`, 'm1to3')
+      .addSelect(`SUM(CASE WHEN c."durationSeconds" >= 180 AND c."durationSeconds" < 300 THEN 1 ELSE 0 END)`, 'm3to5')
+      .addSelect(`SUM(CASE WHEN c."durationSeconds" >= 300 AND c."durationSeconds" < 600 THEN 1 ELSE 0 END)`, 'm5to10')
+      .addSelect(`SUM(CASE WHEN c."durationSeconds" >= 600 THEN 1 ELSE 0 END)`, 'above10m')
+      .where('c."archivedAt" IS NULL');
+    this.applyCreatedAtRange(aggQb, 'c', start, end, isPostgres);
 
-    const calls = allCalls.filter((c) => inRange(c, start, end));
-    const prevCalls = allCalls.filter((c) => inRange(c, prevStart, prevEnd));
+    const prevQb = this.callRepo
+      .createQueryBuilder('c')
+      .select('COUNT(*)', 'prevTotal')
+      .where('c."archivedAt" IS NULL');
+    this.applyCreatedAtRange(prevQb, 'c', prevStart, prevEnd, isPostgres);
 
-    const total = calls.length;
-    const prevTotal = prevCalls.length;
+    const langQb = this.callRepo
+      .createQueryBuilder('c')
+      .select('c."language"', 'language')
+      .addSelect('COUNT(*)', 'cnt')
+      .where('c."archivedAt" IS NULL');
+    this.applyCreatedAtRange(langQb, 'c', start, end, isPostgres);
+    langQb.groupBy('c."language"');
+
+    const dailyColsQb = this.callRepo
+      .createQueryBuilder('c')
+      .select(['c.createdAt', 'c.startedAt', 'c.answeredAt', 'c.status'])
+      .where('c."archivedAt" IS NULL');
+    this.applyCreatedAtRange(dailyColsQb, 'c', start, end, isPostgres);
+    dailyColsQb.orderBy('c.createdAt', 'ASC');
+
+    // Apply SQL EXISTS tag filters BEFORE limiting recentCalls to 10
+    const overviewTagIds = this.parseTagIdsFilter(filters?.tagIds);
+    const overviewTagMatch = filters?.tagMatch === 'all' ? 'all' : 'any';
+    const recentQb = this.callRepo
+      .createQueryBuilder('c')
+      .where('c."archivedAt" IS NULL');
+    this.applyCreatedAtRange(recentQb, 'c', start, end, isPostgres);
+    this.applyCallTagFilter(recentQb, 'c', overviewTagIds, overviewTagMatch);
+    recentQb.orderBy('c.createdAt', 'DESC').addOrderBy('c.id', 'DESC').take(10);
+
+    const [aggRaw, prevRaw, langRows, dailyCalls, recentRows, recentContacts, upcomingFollowUps] = await Promise.all([
+      aggQb.getRawOne<Record<string, string | number | null>>(),
+      prevQb.getRawOne<Record<string, string | number | null>>(),
+      langQb.getRawMany<{ language: string | null; cnt: string | number }>(),
+      dailyColsQb.getMany(),
+      recentQb.getMany(),
+      this.contactsService.list({ take: 6 }).catch(() => ({ items: [] })),
+      this.followUpsService.list({ take: 6 }).catch(() => ({ items: [] })),
+    ]);
+
+    const num = (v: unknown) => Math.max(0, Number(v || 0) || 0);
+    const total = num(aggRaw?.total);
+    const prevTotal = num(prevRaw?.prevTotal);
     const totalChangePct = prevTotal > 0 ? Math.round(((total - prevTotal) / prevTotal) * 100) : null;
 
-    const inbound = calls.filter((c) => c.direction === 'inbound').length;
-    const outbound = calls.filter((c) => c.direction === 'outbound').length;
-    const answered = calls.filter((c) => Boolean(c.answeredAt) || c.status === 'completed' || c.status === 'in_progress').length;
-    const missed = calls.filter((c) => c.status === 'missed' || c.status === 'no_answer').length;
-    const failed = calls.filter((c) => c.status === 'failed' || c.status === 'busy').length;
-    const completed = calls.filter((c) => c.status === 'completed').length;
-    const transferred = calls.filter((c) => c.status === 'transferred').length;
-
-    const eligibleDurations = calls.filter((c) => (c.durationSeconds || 0) > 0).map((c) => c.durationSeconds);
-    const avgDurationSeconds =
-      eligibleDurations.length > 0
-        ? Math.round(eligibleDurations.reduce((a, b) => a + b, 0) / eligibleDurations.length)
-        : 0;
-
-    const qualifiedLeads = calls.filter((c) => Boolean(c.crmContactId) && Object.keys(c.extractedRequirements || {}).length > 0).length;
-    const bookingsGenerated = calls.filter((c) => Boolean(c.bookingId)).length;
-    const followUpRequired = calls.filter((c) => c.status === 'transferred' || c.status === 'missed' || Boolean(c.followUpId)).length;
+    const inbound = num(aggRaw?.inbound);
+    const outbound = num(aggRaw?.outbound);
+    const answered = num(aggRaw?.answered);
+    const missed = num(aggRaw?.missed);
+    const failed = num(aggRaw?.failed);
+    const completed = num(aggRaw?.completed);
+    const transferred = num(aggRaw?.transferred);
+    const avgDurationSeconds = aggRaw?.avgDur !== null && aggRaw?.avgDur !== undefined ? Math.round(Number(aggRaw.avgDur) || 0) : 0;
+    const qualifiedLeads = num(aggRaw?.qualifiedLeads);
+    const bookingsGenerated = num(aggRaw?.bookingsGenerated);
+    const followUpRequired = num(aggRaw?.followUpRequired);
     const conversionRate = qualifiedLeads > 0 ? Math.round((bookingsGenerated / qualifiedLeads) * 100) : 0;
 
-    // Daily activity series
     const dayMap = new Map<string, { date: string; total: number; answered: number; failed: number }>();
-    for (const c of calls) {
+    for (const c of dailyCalls) {
       const dt = new Date(c.startedAt || c.createdAt || Date.now());
       const key = dt.toISOString().slice(0, 10);
       const row = dayMap.get(key) || { date: key, total: 0, answered: 0, failed: 0 };
@@ -1069,26 +1214,23 @@ export class VoiceCallingService {
     }
     const dailyActivity = Array.from(dayMap.values()).sort((a, b) => a.date.localeCompare(b.date));
 
-    // Language distribution
     const langCounts = { gu: 0, hi: 0, en: 0, other: 0 };
-    for (const c of calls) {
-      if (c.language === 'gu' || c.language === 'gu-en') langCounts.gu += 1;
-      else if (c.language === 'hi' || c.language === 'hi-en') langCounts.hi += 1;
-      else if (c.language === 'en') langCounts.en += 1;
-      else langCounts.other += 1;
+    for (const r of langRows) {
+      const cnt = num(r.cnt);
+      if (r.language === 'gu' || r.language === 'gu-en') langCounts.gu += cnt;
+      else if (r.language === 'hi' || r.language === 'hi-en') langCounts.hi += cnt;
+      else if (r.language === 'en') langCounts.en += cnt;
+      else langCounts.other += cnt;
     }
 
-    // Duration buckets
-    const durationBuckets = { under1m: 0, m1to3: 0, m3to5: 0, m5to10: 0, above10m: 0 };
-    for (const d of eligibleDurations) {
-      if (d < 60) durationBuckets.under1m += 1;
-      else if (d < 180) durationBuckets.m1to3 += 1;
-      else if (d < 300) durationBuckets.m3to5 += 1;
-      else if (d < 600) durationBuckets.m5to10 += 1;
-      else durationBuckets.above10m += 1;
-    }
+    const durationBuckets = {
+      under1m: num(aggRaw?.under1m),
+      m1to3: num(aggRaw?.m1to3),
+      m3to5: num(aggRaw?.m3to5),
+      m5to10: num(aggRaw?.m5to10),
+      above10m: num(aggRaw?.above10m),
+    };
 
-    // Data-backed insights
     const insights: string[] = [];
     if (total > 0) {
       if (totalChangePct !== null) {
@@ -1104,8 +1246,7 @@ export class VoiceCallingService {
       }
     }
 
-    const recentContacts = await this.contactsService.list({ take: 6 }).catch(() => ({ items: [] }));
-    const upcomingFollowUps = await this.followUpsService.list({ take: 6 }).catch(() => ({ items: [] }));
+    const recentCalls = await this.attachTagsToCalls(recentRows);
 
     return {
       totalCalls: total,
@@ -1126,7 +1267,7 @@ export class VoiceCallingService {
       languageDistribution: langCounts,
       durationBuckets,
       insights,
-      recentCalls: calls.slice(0, 10),
+      recentCalls,
       recentQualifiedLeads: recentContacts.items || [],
       upcomingFollowUps: upcomingFollowUps.items || [],
       latencyTelemetry: this.getLatencyStats('live_call'),
@@ -1145,11 +1286,17 @@ export class VoiceCallingService {
     sortBy?: string;
     sortOrder?: 'ASC' | 'DESC';
     search?: string;
+    tagIds?: string | string[];
+    tagMatch?: 'any' | 'all';
+    includeArchived?: boolean;
     take?: number;
     skip?: number;
   }) {
     const liveStatuses = ['queued', 'initiated', 'ringing', 'answered', 'in_progress', 'transferring'];
     const qb = this.callRepo.createQueryBuilder('c');
+    if (!filters.includeArchived) {
+      qb.andWhere('c.archivedAt IS NULL');
+    }
     if (filters.liveOnly) {
       qb.andWhere('c.status IN (:...liveStatuses)', { liveStatuses });
     }
@@ -1180,6 +1327,25 @@ export class VoiceCallingService {
     if (filters.search?.trim()) {
       const s = `%${filters.search.trim().toLowerCase()}%`;
       qb.andWhere('(LOWER(c.phoneNumber) LIKE :s OR LOWER(c.customerName) LIKE :s)', { s });
+    }
+
+    const parsedTagIds = this.parseTagIdsFilter(filters.tagIds);
+    if (parsedTagIds.length > 0) {
+      const matchMode = filters.tagMatch === 'all' ? 'all' : 'any';
+      if (matchMode === 'all') {
+        parsedTagIds.forEach((tid, idx) => {
+          const pName = `callTagId_${idx}`;
+          qb.andWhere(
+            `(EXISTS (SELECT 1 FROM voice_call_tags vct WHERE vct."callId" = c.id AND vct."tagId" = :${pName}) OR (c."crmContactId" IS NOT NULL AND EXISTS (SELECT 1 FROM crm_contact_tags cct WHERE cct."contactId" = c."crmContactId" AND cct."tagId" = :${pName})))`,
+            { [pName]: tid },
+          );
+        });
+      } else {
+        qb.andWhere(
+          `(EXISTS (SELECT 1 FROM voice_call_tags vct WHERE vct."callId" = c.id AND vct."tagId" IN (:...anyCallTagIds)) OR (c."crmContactId" IS NOT NULL AND EXISTS (SELECT 1 FROM crm_contact_tags cct WHERE cct."contactId" = c."crmContactId" AND cct."tagId" IN (:...anyCallTagIds))))`,
+          { anyCallTagIds: parsedTagIds },
+        );
+      }
     }
 
     let stats: {
@@ -1217,10 +1383,19 @@ export class VoiceCallingService {
       };
     }
 
-    const sortCol = filters.sortBy === 'durationSeconds' ? 'c.durationSeconds' : 'c.createdAt';
+    const SORT_ALLOWLIST: Record<string, string> = {
+      createdAt: 'c.createdAt',
+      durationSeconds: 'c.durationSeconds',
+      startedAt: 'c.startedAt',
+      updatedAt: 'c.updatedAt',
+    };
+    const sortCol = SORT_ALLOWLIST[filters.sortBy || ''] || 'c.createdAt';
     const sortDir = filters.sortOrder === 'ASC' ? 'ASC' : 'DESC';
-    qb.orderBy(sortCol, sortDir).take(filters.take || 50).skip(filters.skip || 0);
-    const [items, total] = await qb.getManyAndCount();
+    const take = Math.min(200, Math.max(1, Number(filters.take) || 50));
+    const skip = Math.max(0, Number(filters.skip) || 0);
+    qb.orderBy(sortCol, sortDir).addOrderBy('c.id', sortDir).take(take).skip(skip);
+    const [rawItems, total] = await qb.getManyAndCount();
+    const items = await this.attachTagsToCalls(rawItems);
     return { items, total, ...(stats ? { stats } : {}) };
   }
 
@@ -1232,6 +1407,7 @@ export class VoiceCallingService {
     endDate?: string;
     durationFilter?: string;
     search?: string;
+    includeArchived?: boolean;
   }): Promise<string> {
     const { items } = await this.listCalls({ ...filters, take: 2000, skip: 0 });
     const esc = (v: unknown) => {
@@ -1269,10 +1445,18 @@ export class VoiceCallingService {
         crmContact = null;
       }
     }
+    const [tags, contactTags] = await Promise.all([
+      this.voiceTagsService ? this.voiceTagsService.getCallTags(call.id).catch(() => []) : Promise.resolve([]),
+      call.crmContactId && this.voiceTagsService
+        ? this.voiceTagsService.getContactTags(call.crmContactId).catch(() => [])
+        : Promise.resolve([]),
+    ]);
     return {
       call,
       transcripts,
       crmContact,
+      tags,
+      contactTags,
       agentName: settings.agentName,
       providerStatus: {
         gemini: Boolean(process.env.GEMINI_API_KEY),
@@ -1298,8 +1482,95 @@ export class VoiceCallingService {
     return { ok: true, providerHungUp, call: updated };
   }
 
-  async listCampaigns() {
-    return this.campaignRepo.find({ order: { createdAt: 'DESC' } });
+  async updateCallMetadata(callId: string, dto: UpdateVoiceCallMetadataDto) {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+
+    let changed = false;
+    if (dto.outcome !== undefined) {
+      call.outcome = dto.outcome.trim();
+      changed = true;
+    }
+    if (dto.employeeNotes !== undefined) {
+      call.employeeNotes = dto.employeeNotes === null ? null : dto.employeeNotes.trim();
+      changed = true;
+    }
+    if (dto.summary !== undefined) {
+      call.summary = dto.summary === null ? null : dto.summary.trim();
+      changed = true;
+    }
+    if (dto.assignedEmployeeId !== undefined) {
+      call.assignedEmployeeId =
+        dto.assignedEmployeeId === null || !dto.assignedEmployeeId.trim() ? null : dto.assignedEmployeeId.trim();
+      changed = true;
+    }
+
+    if (changed) {
+      await this.callRepo.save(call);
+    }
+    return this.getCallDetails(call.id);
+  }
+
+  async archiveCall(callId: string) {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+    if (!call.archivedAt) {
+      call.archivedAt = new Date();
+      await this.callRepo.save(call);
+    }
+    return this.getCallDetails(call.id);
+  }
+
+  async restoreCall(callId: string) {
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) throw new NotFoundException('Call not found');
+    if (call.archivedAt) {
+      call.archivedAt = null;
+      await this.callRepo.save(call);
+    }
+    return this.getCallDetails(call.id);
+  }
+
+  async listCampaigns(filters?: {
+    status?: string;
+    search?: string;
+    tagIds?: string | string[];
+    tagMatch?: 'any' | 'all';
+  }) {
+    const qb = this.campaignRepo.createQueryBuilder('camp');
+    if (filters?.status && filters.status !== 'all') {
+      qb.andWhere('camp.status = :status', { status: filters.status });
+    }
+    if (filters?.search?.trim()) {
+      const s = `%${filters.search.trim().toLowerCase()}%`;
+      qb.andWhere('(LOWER(camp.name) LIKE :s OR LOWER(camp.segment) LIKE :s)', { s });
+    }
+    const parsedTagIds = this.parseTagIdsFilter(filters?.tagIds);
+    if (parsedTagIds.length > 0) {
+      const matchMode = filters?.tagMatch === 'all' ? 'all' : 'any';
+      if (matchMode === 'all') {
+        parsedTagIds.forEach((tid, idx) => {
+          const pName = `campTagId_${idx}`;
+          qb.andWhere(
+            `EXISTS (SELECT 1 FROM voice_campaign_tags vct WHERE vct."campaignId" = camp.id AND vct."tagId" = :${pName})`,
+            { [pName]: tid },
+          );
+        });
+      } else {
+        qb.andWhere(
+          `EXISTS (SELECT 1 FROM voice_campaign_tags vct WHERE vct."campaignId" = camp.id AND vct."tagId" IN (:...anyCampTagIds))`,
+          { anyCampTagIds: parsedTagIds },
+        );
+      }
+    }
+    const campaigns = await qb.orderBy('camp.createdAt', 'DESC').addOrderBy('camp.id', 'DESC').getMany();
+    if (!this.voiceTagsService || campaigns.length === 0) {
+      return campaigns.map((c) => ({ ...c, tags: [] }));
+    }
+    const tagMap = await this.voiceTagsService
+      .getTagsForCampaigns(campaigns.map((c) => c.id))
+      .catch(() => new Map<string, TagSummaryDto[]>());
+    return campaigns.map((c) => ({ ...c, tags: tagMap.get(c.id) || [] }));
   }
 
   async createCampaign(data: Partial<VoiceCampaign>) {
@@ -1321,14 +1592,68 @@ export class VoiceCallingService {
     return this.campaignRepo.save(campaign);
   }
 
-  async getCampaignDetails(id: string) {
+  async updateCampaign(id: string, dto: UpdateVoiceCampaignDto) {
     const campaign = await this.campaignRepo.findOne({ where: { id } });
     if (!campaign) throw new NotFoundException('Campaign not found');
-    const calls = await this.callRepo.find({
-      where: { campaignId: id },
-      order: { createdAt: 'DESC' },
-      take: 200,
-    });
+
+    if (campaign.status === 'completed' || campaign.status === 'cancelled') {
+      throw new BadRequestException(`Cannot edit a ${campaign.status} campaign.`);
+    }
+    if (campaign.status === 'running') {
+      const execFieldsTouched =
+        dto.segment !== undefined ||
+        dto.scheduleAt !== undefined ||
+        dto.maxRetries !== undefined ||
+        dto.retryDelayMinutes !== undefined ||
+        dto.campaignType !== undefined;
+      if (execFieldsTouched) {
+        throw new BadRequestException(
+          'Cannot edit execution-critical fields (segment, schedule, retries, type) while campaign is running. Pause it first.',
+        );
+      }
+    }
+
+    if (dto.name !== undefined) {
+      const cleanName = dto.name.trim();
+      if (cleanName.length < 2) throw new BadRequestException('Campaign name must be at least 2 characters.');
+      campaign.name = cleanName;
+    }
+    if (dto.description !== undefined) {
+      campaign.description = dto.description === null ? null : dto.description.trim();
+    }
+    if (dto.objective !== undefined) {
+      campaign.objective = dto.objective.trim();
+    }
+    if (dto.campaignType !== undefined) {
+      campaign.campaignType = dto.campaignType.trim();
+    }
+    if (dto.segment !== undefined) {
+      campaign.segment = dto.segment.trim();
+    }
+    if (dto.scheduleAt !== undefined) {
+      campaign.scheduleAt = dto.scheduleAt ? new Date(dto.scheduleAt) : null;
+    }
+    if (dto.maxRetries !== undefined) {
+      campaign.maxRetries = dto.maxRetries;
+    }
+    if (dto.retryDelayMinutes !== undefined) {
+      campaign.retryDelayMinutes = dto.retryDelayMinutes;
+    }
+
+    const log = Array.isArray(campaign.activityLog) ? [...campaign.activityLog] : [];
+    log.push({ action: 'Campaign Updated', at: new Date().toISOString() });
+    campaign.activityLog = log;
+    return this.campaignRepo.save(campaign);
+  }
+
+  async getCampaignDetails(id: string, options?: { includeArchived?: boolean }) {
+    const campaign = await this.campaignRepo.findOne({ where: { id } });
+    if (!campaign) throw new NotFoundException('Campaign not found');
+    const qb = this.callRepo.createQueryBuilder('c').where('c."campaignId" = :id', { id });
+    if (!options?.includeArchived) {
+      qb.andWhere('c."archivedAt" IS NULL');
+    }
+    const calls = await qb.orderBy('c.createdAt', 'DESC').addOrderBy('c.id', 'DESC').take(200).getMany();
     return { campaign, calls };
   }
 
@@ -1395,6 +1720,126 @@ export class VoiceCallingService {
     return this.campaignRepo.save(campaign);
   }
 
+  private static readonly IST_OFFSET_MS = 330 * 60 * 1000;
+
+  private toIstDateKey(date: Date): string {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  }
+
+  private parseStrictIsoDateKey(raw: string, label: string): { year: number; month: number; day: number; key: string } {
+    const clean = String(raw || '').trim();
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clean);
+    if (!m) {
+      throw new BadRequestException(`Invalid ${label}: "${clean}". Expected YYYY-MM-DD.`);
+    }
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      Number.isNaN(check.getTime()) ||
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      throw new BadRequestException(`Invalid calendar ${label}: "${clean}".`);
+    }
+    return { year, month, day, key: clean };
+  }
+
+  private addDaysToDateKey(dateKey: string, deltaDays: number): string {
+    const { year, month, day } = this.parseStrictIsoDateKey(dateKey, 'date');
+    const shifted = new Date(Date.UTC(year, month - 1, day + deltaDays));
+    const y = String(shifted.getUTCFullYear()).padStart(4, '0');
+    const m = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(shifted.getUTCDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  private istDayStartUtc(dateKey: string): Date {
+    const { year, month, day } = this.parseStrictIsoDateKey(dateKey, 'startDate');
+    return new Date(Date.UTC(year, month - 1, day, 0, 0, 0, 0) - VoiceCallingService.IST_OFFSET_MS);
+  }
+
+  private istDayEndUtc(dateKey: string): Date {
+    const { year, month, day } = this.parseStrictIsoDateKey(dateKey, 'endDate');
+    return new Date(Date.UTC(year, month - 1, day, 23, 59, 59, 999) - VoiceCallingService.IST_OFFSET_MS);
+  }
+
+  private resolveIstReportRange(filters: {
+    range?: string;
+    startDate?: string;
+    endDate?: string;
+  }): { startKey: string; endKey: string; start: Date; end: Date } {
+    const hasStart = typeof filters.startDate === 'string' && filters.startDate.trim().length > 0;
+    const hasEnd = typeof filters.endDate === 'string' && filters.endDate.trim().length > 0;
+
+    let startKey: string;
+    let endKey: string;
+
+    if (filters.range === 'custom' || hasStart || hasEnd) {
+      if (!hasStart || !hasEnd) {
+        throw new BadRequestException('Both startDate and endDate are required for a custom date range.');
+      }
+      startKey = this.parseStrictIsoDateKey(filters.startDate!, 'startDate').key;
+      endKey = this.parseStrictIsoDateKey(filters.endDate!, 'endDate').key;
+      if (startKey > endKey) {
+        throw new BadRequestException('startDate cannot be after endDate.');
+      }
+    } else {
+      const todayKey = this.toIstDateKey(new Date());
+      const r = filters.range || '7d';
+      if (r === 'today') {
+        startKey = todayKey;
+        endKey = todayKey;
+      } else if (r === 'yesterday') {
+        const yest = this.addDaysToDateKey(todayKey, -1);
+        startKey = yest;
+        endKey = yest;
+      } else if (r === '30d') {
+        startKey = this.addDaysToDateKey(todayKey, -29);
+        endKey = todayKey;
+      } else if (r === 'month') {
+        startKey = `${todayKey.slice(0, 7)}-01`;
+        endKey = todayKey;
+      } else if (r === 'year') {
+        startKey = `${todayKey.slice(0, 4)}-01-01`;
+        endKey = todayKey;
+      } else {
+        startKey = this.addDaysToDateKey(todayKey, -6);
+        endKey = todayKey;
+      }
+    }
+
+    const start = this.istDayStartUtc(startKey);
+    const end = this.istDayEndUtc(endKey);
+    const daySpan = Math.round((end.getTime() - start.getTime() + 1) / 86_400_000);
+    if (daySpan > 366) {
+      throw new BadRequestException('Date range cannot exceed 366 days.');
+    }
+    return { startKey, endKey, start, end };
+  }
+
+  private static readonly QUALIFIED_OUTCOMES = new Set([
+    'qualified',
+    'interested',
+    'interested – requirement identified',
+    'interested - requirement identified',
+    'founder / director discussion requested',
+  ]);
+
+  private isQualifiedCall(call: Pick<VoiceCall, 'outcome' | 'bookingId'>): boolean {
+    if (call.bookingId) return true;
+    const norm = String(call.outcome || '').trim().toLowerCase();
+    if (!norm) return false;
+    return VoiceCallingService.QUALIFIED_OUTCOMES.has(norm);
+  }
+
   async getReportsSummary(filters: {
     range?: string;
     startDate?: string;
@@ -1404,41 +1849,21 @@ export class VoiceCallingService {
     language?: string;
     status?: string;
   }) {
-    const now = new Date();
-    let start: Date;
-    let end: Date = new Date(now);
-    end.setHours(23, 59, 59, 999);
+    const { startKey, endKey, start, end } = this.resolveIstReportRange(filters);
+    const isPostgres = this.callRepo.manager?.connection?.options?.type === 'postgres';
 
-    if (filters.startDate && filters.endDate) {
-      start = new Date(filters.startDate);
-      end = new Date(filters.endDate);
-      end.setHours(23, 59, 59, 999);
+    const qb = this.callRepo.createQueryBuilder('c');
+    if (isPostgres) {
+      qb.where('c.createdAt >= :start AND c.createdAt <= :end', { start, end });
     } else {
-      start = new Date(now);
-      const r = filters.range || '7d';
-      if (r === 'today') {
-        start.setHours(0, 0, 0, 0);
-      } else if (r === 'yesterday') {
-        start.setDate(start.getDate() - 1);
-        start.setHours(0, 0, 0, 0);
-        end = new Date(start);
-        end.setHours(23, 59, 59, 999);
-      } else if (r === '30d') {
-        start.setDate(start.getDate() - 29);
-        start.setHours(0, 0, 0, 0);
-      } else if (r === 'month') {
-        start = new Date(now.getFullYear(), now.getMonth(), 1);
-      } else if (r === 'year') {
-        start = new Date(now.getFullYear(), 0, 1);
-      } else {
-        start.setDate(start.getDate() - 6);
-        start.setHours(0, 0, 0, 0);
-      }
+      qb.where('julianday(c.createdAt) >= julianday(:startIso) AND julianday(c.createdAt) <= julianday(:endIso)', {
+        startIso: start.toISOString(),
+        endIso: end.toISOString(),
+      });
     }
+    // Reports exclude soft-archived calls so archived records do not distort active analytics.
+    qb.andWhere('c.archivedAt IS NULL');
 
-    const qb = this.callRepo
-      .createQueryBuilder('c')
-      .where('c.createdAt >= :start AND c.createdAt <= :end', { start, end });
     if (filters.direction && filters.direction !== 'all') {
       qb.andWhere('c.direction = :direction', { direction: filters.direction });
     }
@@ -1456,8 +1881,8 @@ export class VoiceCallingService {
     const campaigns = await this.campaignRepo.find({ order: { createdAt: 'DESC' } });
     const settings = await this.getOrCreateSettings();
 
-    const answeredSet = new Set(['answered', 'in_progress', 'completed', 'transferred']);
-    const missedSet = new Set(['missed', 'no_answer', 'busy']);
+    const answeredStatuses = new Set(['answered', 'in_progress', 'completed', 'transferred']);
+    const missedStatuses = new Set(['missed', 'no_answer', 'busy']);
 
     let answeredCalls = 0;
     let missedCalls = 0;
@@ -1470,31 +1895,61 @@ export class VoiceCallingService {
     const inboundStats = { total: 0, answered: 0, missed: 0, failed: 0, durSum: 0, durCount: 0 };
     const outboundStats = { total: 0, answered: 0, missed: 0, failed: 0, durSum: 0, durCount: 0 };
     const langMap = new Map<string, { language: string; total: number; answered: number; failed: number; durSum: number; durCount: number; qualified: number }>();
+    const outcomeMap = new Map<string, number>();
+    const agentMap = new Map<
+      string,
+      {
+        agentId: string | null;
+        agentName: string;
+        totalCalls: number;
+        answeredCalls: number;
+        completedCalls: number;
+        failedCalls: number;
+        durSum: number;
+        durCount: number;
+        qualifiedSet: Set<string>;
+      }
+    >();
     const dailyMap = new Map<string, { date: string; total: number; inbound: number; outbound: number; answered: number; missed: number; failed: number }>();
+
+    // Pre-fill calendar days in Asia/Kolkata chronologically so missing days show 0
+    let cursorKey = startKey;
+    while (cursorKey <= endKey) {
+      dailyMap.set(cursorKey, { date: cursorKey, total: 0, inbound: 0, outbound: 0, answered: 0, missed: 0, failed: 0 });
+      cursorKey = this.addDaysToDateKey(cursorKey, 1);
+    }
+
     const durationBuckets = { under30s: 0, s30to60: 0, m1to3: 0, m3to5: 0, m5to10: 0, above10m: 0 };
 
-    const qualifiedContactIds = new Set<string>();
+    const qualifiedKeys = new Set<string>();
     const bookingIds = new Set<string>();
-    const followUpIds = new Set<string>();
+    const linkedFollowUpIds = new Set<string>();
+    const campaignPeriodMap = new Map<
+      string,
+      { periodCalls: number; periodAnswered: number; periodCompleted: number; periodFailed: number; periodQualified: number }
+    >();
 
     for (const c of calls) {
-      const isAns = answeredSet.has(c.status);
-      const isMiss = missedSet.has(c.status);
+      const isAns = Boolean(c.answeredAt) || answeredStatuses.has(c.status);
+      const isMiss = !isAns && missedStatuses.has(c.status);
       const isFail = c.status === 'failed';
+      const isQualified = this.isQualifiedCall(c);
+      const duration = typeof c.durationSeconds === 'number' && Number.isFinite(c.durationSeconds) && c.durationSeconds > 0 ? c.durationSeconds : 0;
+
       if (isAns) answeredCalls++;
       if (isMiss) missedCalls++;
       if (isFail) failedCalls++;
       if (c.status === 'completed') completedCalls++;
       if (c.status === 'transferred') transferredCalls++;
 
-      if (isAns && c.durationSeconds > 0) {
-        totalTalkSeconds += c.durationSeconds;
+      if (isAns && duration > 0) {
+        totalTalkSeconds += duration;
         validDurationCount++;
-        if (c.durationSeconds < 30) durationBuckets.under30s++;
-        else if (c.durationSeconds < 60) durationBuckets.s30to60++;
-        else if (c.durationSeconds <= 180) durationBuckets.m1to3++;
-        else if (c.durationSeconds <= 300) durationBuckets.m3to5++;
-        else if (c.durationSeconds <= 600) durationBuckets.m5to10++;
+        if (duration < 30) durationBuckets.under30s++;
+        else if (duration < 60) durationBuckets.s30to60++;
+        else if (duration <= 180) durationBuckets.m1to3++;
+        else if (duration <= 300) durationBuckets.m3to5++;
+        else if (duration <= 600) durationBuckets.m5to10++;
         else durationBuckets.above10m++;
       }
 
@@ -1503,8 +1958,8 @@ export class VoiceCallingService {
       if (isAns) dirTarget.answered++;
       if (isMiss) dirTarget.missed++;
       if (isFail) dirTarget.failed++;
-      if (isAns && c.durationSeconds > 0) {
-        dirTarget.durSum += c.durationSeconds;
+      if (isAns && duration > 0) {
+        dirTarget.durSum += duration;
         dirTarget.durCount++;
       }
 
@@ -1513,14 +1968,45 @@ export class VoiceCallingService {
       lEntry.total++;
       if (isAns) lEntry.answered++;
       if (isFail) lEntry.failed++;
-      if (isAns && c.durationSeconds > 0) {
-        lEntry.durSum += c.durationSeconds;
+      if (isAns && duration > 0) {
+        lEntry.durSum += duration;
         lEntry.durCount++;
       }
-      if (c.outcome === 'qualified' || c.bookingId) lEntry.qualified++;
+      if (isQualified) lEntry.qualified++;
       langMap.set(langKey, lEntry);
 
-      const dateKey = (c.createdAt ? new Date(c.createdAt) : new Date()).toISOString().slice(0, 10);
+      // Outcome breakdown (preserve distinct outcomes; label null/empty explicitly)
+      const outcomeLabel = typeof c.outcome === 'string' && c.outcome.trim() ? c.outcome.trim() : 'Unknown / Not Recorded';
+      outcomeMap.set(outcomeLabel, (outcomeMap.get(outcomeLabel) || 0) + 1);
+
+      // Multi-agent breakdown using actual stored assignedEmployeeId (separate Unassigned group)
+      const rawAgentId = typeof c.assignedEmployeeId === 'string' && c.assignedEmployeeId.trim() ? c.assignedEmployeeId.trim() : null;
+      const agentKey = rawAgentId || '__unassigned__';
+      const aEntry = agentMap.get(agentKey) || {
+        agentId: rawAgentId,
+        agentName: rawAgentId || 'Unassigned',
+        totalCalls: 0,
+        answeredCalls: 0,
+        completedCalls: 0,
+        failedCalls: 0,
+        durSum: 0,
+        durCount: 0,
+        qualifiedSet: new Set<string>(),
+      };
+      aEntry.totalCalls++;
+      if (isAns) aEntry.answeredCalls++;
+      if (c.status === 'completed') aEntry.completedCalls++;
+      if (isFail) aEntry.failedCalls++;
+      if (isAns && duration > 0) {
+        aEntry.durSum += duration;
+        aEntry.durCount++;
+      }
+      if (isQualified) aEntry.qualifiedSet.add(c.crmContactId || c.id);
+      agentMap.set(agentKey, aEntry);
+
+      // Daily trend bucketed by Asia/Kolkata calendar date
+      const createdDate = c.createdAt ? new Date(c.createdAt) : start;
+      const dateKey = this.toIstDateKey(createdDate);
       const dEntry = dailyMap.get(dateKey) || { date: dateKey, total: 0, inbound: 0, outbound: 0, answered: 0, missed: 0, failed: 0 };
       dEntry.total++;
       if (c.direction === 'inbound') dEntry.inbound++;
@@ -1530,23 +2016,84 @@ export class VoiceCallingService {
       if (isFail) dEntry.failed++;
       dailyMap.set(dateKey, dEntry);
 
-      if (c.crmContactId && (c.outcome === 'qualified' || c.bookingId)) {
-        qualifiedContactIds.add(c.crmContactId);
+      if (c.campaignId) {
+        const cp = campaignPeriodMap.get(c.campaignId) || {
+          periodCalls: 0,
+          periodAnswered: 0,
+          periodCompleted: 0,
+          periodFailed: 0,
+          periodQualified: 0,
+        };
+        cp.periodCalls++;
+        if (isAns) cp.periodAnswered++;
+        if (c.status === 'completed') cp.periodCompleted++;
+        if (isFail) cp.periodFailed++;
+        if (isQualified) cp.periodQualified++;
+        campaignPeriodMap.set(c.campaignId, cp);
+      }
+
+      if (isQualified) {
+        qualifiedKeys.add(c.crmContactId || c.id);
       }
       if (c.bookingId) bookingIds.add(c.bookingId);
-      if (c.followUpId) followUpIds.add(c.followUpId);
+      if (c.followUpId) linkedFollowUpIds.add(c.followUpId);
+    }
+
+    // Verify real follow-up records exist when CrmFollowUp repository is accessible
+    let followUpsCreated = linkedFollowUpIds.size;
+    if (linkedFollowUpIds.size > 0 && this.callRepo.manager?.getRepository) {
+      try {
+        const followUpRepo = this.callRepo.manager.getRepository(CrmFollowUp);
+        const ids = Array.from(linkedFollowUpIds);
+        const existingCount = await followUpRepo.count({ where: { id: In(ids) } });
+        followUpsCreated = existingCount;
+      } catch {
+        // Fallback to distinct non-empty followUpId references when table/manager is mocked
+        followUpsCreated = linkedFollowUpIds.size;
+      }
     }
 
     const totalCalls = calls.length;
     const answerRate = totalCalls > 0 ? Math.round((answeredCalls / totalCalls) * 1000) / 10 : 0;
     const avgDurationSeconds = validDurationCount > 0 ? Math.round(totalTalkSeconds / validDurationCount) : 0;
-    const qualifiedLeads = qualifiedContactIds.size;
+    const qualifiedLeads = qualifiedKeys.size;
     const confirmedBookings = bookingIds.size;
     const bookingConversionRate = qualifiedLeads > 0 ? Math.round((confirmedBookings / qualifiedLeads) * 1000) / 10 : 0;
 
+    const outcomeBreakdown = Array.from(outcomeMap.entries())
+      .map(([outcome, count]) => ({
+        outcome,
+        count,
+        percentage: totalCalls > 0 ? Math.round((count / totalCalls) * 1000) / 10 : 0,
+      }))
+      .sort((a, b) => b.count - a.count || a.outcome.localeCompare(b.outcome));
+
+    const agentBreakdown = Array.from(agentMap.values())
+      .map((a) => ({
+        agentId: a.agentId,
+        agentName: a.agentName,
+        totalCalls: a.totalCalls,
+        answeredCalls: a.answeredCalls,
+        completedCalls: a.completedCalls,
+        failedCalls: a.failedCalls,
+        avgDurationSeconds: a.durCount > 0 ? Math.round(a.durSum / a.durCount) : 0,
+        qualifiedLeads: a.qualifiedSet.size,
+        percentage: totalCalls > 0 ? Math.round((a.totalCalls / totalCalls) * 1000) / 10 : 0,
+      }))
+      .sort((a, b) => b.totalCalls - a.totalCalls || a.agentName.localeCompare(b.agentName));
+
+    const dailyTrends = Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+
     return {
       generatedAt: new Date().toISOString(),
-      period: { startDate: start.toISOString(), endDate: end.toISOString() },
+      timezone: 'Asia/Kolkata',
+      archivePolicy: 'excluded',
+      period: {
+        startDate: startKey,
+        endDate: endKey,
+        startUtc: start.toISOString(),
+        endUtc: end.toISOString(),
+      },
       kpis: {
         totalCalls,
         answeredCalls,
@@ -1559,7 +2106,7 @@ export class VoiceCallingService {
         answerRate,
         qualifiedLeads,
         confirmedBookings,
-        followUpsCreated: followUpIds.size,
+        followUpsCreated,
         bookingConversionRate,
       },
       directionBreakdown: {
@@ -1582,8 +2129,10 @@ export class VoiceCallingService {
         avgDurationSeconds: l.durCount > 0 ? Math.round(l.durSum / l.durCount) : 0,
         qualifiedLeads: l.qualified,
       })),
+      outcomeBreakdown,
+      agentBreakdown,
       durationBuckets,
-      dailyTrends: Array.from(dailyMap.values()),
+      dailyTrends,
       agentPerformance: {
         agentName: settings.agentName,
         totalCalls,
@@ -1595,16 +2144,31 @@ export class VoiceCallingService {
         qualifiedLeads,
         completionRate: totalCalls > 0 ? Math.round((completedCalls / totalCalls) * 1000) / 10 : 0,
       },
-      campaigns: campaigns.map((camp) => ({
-        id: camp.id,
-        name: camp.name,
-        objective: camp.objective,
-        status: camp.status,
-        answeredCount: camp.answeredCount || 0,
-        qualifiedCount: camp.qualifiedCount || 0,
-        failedCount: camp.failedCount || 0,
-        completedCount: camp.completedCount || 0,
-      })),
+      campaigns: campaigns.map((camp) => {
+        const period = campaignPeriodMap.get(camp.id) || {
+          periodCalls: 0,
+          periodAnswered: 0,
+          periodCompleted: 0,
+          periodFailed: 0,
+          periodQualified: 0,
+        };
+        return {
+          id: camp.id,
+          name: camp.name,
+          objective: camp.objective,
+          status: camp.status,
+          periodCalls: period.periodCalls,
+          periodAnswered: period.periodAnswered,
+          periodCompleted: period.periodCompleted,
+          periodFailed: period.periodFailed,
+          periodQualified: period.periodQualified,
+          lifetimeTotalContacts: Array.isArray(camp.targetContactIds) ? camp.targetContactIds.length : 0,
+          answeredCount: camp.answeredCount || 0,
+          qualifiedCount: camp.qualifiedCount || 0,
+          failedCount: camp.failedCount || 0,
+          completedCount: camp.completedCount || 0,
+        };
+      }),
     };
   }
 
@@ -1623,9 +2187,9 @@ export class VoiceCallingService {
       const neutralized = /^[=+\-@]/.test(s) ? `'${s}` : s;
       return `"${neutralized.replace(/"/g, '""')}"`;
     };
-    const lines = [
-      ['Report Generated', summary.generatedAt].map(safeCell).join(','),
-      ['Period Start', summary.period.startDate, 'Period End', summary.period.endDate].map(safeCell).join(','),
+    const lines: string[] = [
+      ['Report Generated', summary.generatedAt, 'Timezone', summary.timezone].map(safeCell).join(','),
+      ['Period Start (IST)', summary.period.startDate, 'Period End (IST)', summary.period.endDate].map(safeCell).join(','),
       '',
       ['Metric', 'Value'].map(safeCell).join(','),
       ['Total Calls', summary.kpis.totalCalls].map(safeCell).join(','),
@@ -1640,6 +2204,24 @@ export class VoiceCallingService {
       ['Confirmed Bookings', summary.kpis.confirmedBookings].map(safeCell).join(','),
       ['Follow-ups Created', summary.kpis.followUpsCreated].map(safeCell).join(','),
       ['Booking Conversion Rate (%)', summary.kpis.bookingConversionRate].map(safeCell).join(','),
+      '',
+      ['Calls by Outcome', 'Count', 'Percentage (%)'].map(safeCell).join(','),
+      ...summary.outcomeBreakdown.map((o) => [o.outcome, o.count, o.percentage].map(safeCell).join(',')),
+      '',
+      ['Calls by Agent', 'Total Calls', 'Answered', 'Completed', 'Failed', 'Qualified Leads', 'Avg Duration (s)'].map(safeCell).join(','),
+      ...summary.agentBreakdown.map((a) =>
+        [a.agentName, a.totalCalls, a.answeredCalls, a.completedCalls, a.failedCalls, a.qualifiedLeads, a.avgDurationSeconds].map(safeCell).join(','),
+      ),
+      '',
+      ['Daily Trend (IST)', 'Total', 'Inbound', 'Outbound', 'Answered', 'Missed', 'Failed'].map(safeCell).join(','),
+      ...summary.dailyTrends.map((d) =>
+        [d.date, d.total, d.inbound, d.outbound, d.answered, d.missed, d.failed].map(safeCell).join(','),
+      ),
+      '',
+      ['Campaign', 'Status', 'Period Calls', 'Period Answered', 'Period Qualified', 'Period Failed', 'Lifetime Completed', 'Lifetime Failed'].map(safeCell).join(','),
+      ...summary.campaigns.map((c) =>
+        [c.name, c.status, c.periodCalls, c.periodAnswered, c.periodQualified, c.periodFailed, c.completedCount, c.failedCount].map(safeCell).join(','),
+      ),
     ];
     return lines.join('\n');
   }

@@ -9,6 +9,7 @@ import { VoiceCampaignsTab, type VoiceCampaignItem } from './VoiceCampaignsTab';
 import { VoiceReportsTab } from './VoiceReportsTab';
 import { VoiceConversationIntelligenceTab } from './VoiceConversationIntelligenceTab';
 import { VoiceCallDetailsModal, type CallDetailsPayload } from './VoiceCallDetailsModal';
+import { useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
 interface VoiceCallItem {
   id: string;
@@ -31,21 +32,36 @@ interface VoiceCallItem {
 type TabKey = 'overview' | 'live' | 'history' | 'settings' | 'campaigns' | 'reports' | 'intelligence';
 
 export const VoiceCalling: React.FC = () => {
+  const { canWrite } = useVoiceRolePermissions();
   const [tab, setTab] = useState<TabKey>('overview');
   const [calls, setCalls] = useState<VoiceCallItem[]>([]);
   const [selectedCall, setSelectedCall] = useState<CallDetailsPayload | null>(null);
   const [settings, setSettings] = useState<VoiceSettingsData | null>(null);
   const [campaigns, setCampaigns] = useState<VoiceCampaignItem[]>([]);
+  const [availableTags, setAvailableTags] = useState<VoiceTagItem[]>([]);
   const [outboundPhone, setOutboundPhone] = useState('');
   const [outboundPending, setOutboundPending] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
 
+  const loadTags = async () => {
+    try {
+      const res = await fetch('/api/voice/tags', { credentials: 'include' });
+      if (res.ok) {
+        const rows = await res.json();
+        setAvailableTags(Array.isArray(rows) ? rows : []);
+      }
+    } catch {
+      // non-blocking tag list fetch
+    }
+  };
+
   const loadAll = async () => {
     try {
-      const [callsRes, setRes, campRes] = await Promise.all([
-        fetch('/api/voice/calls?take=50'),
-        fetch('/api/voice/settings'),
-        fetch('/api/voice/campaigns'),
+      const [callsRes, setRes, campRes, tagsRes] = await Promise.all([
+        fetch('/api/voice/calls?take=50', { credentials: 'include' }),
+        fetch('/api/voice/settings', { credentials: 'include' }),
+        fetch('/api/voice/campaigns', { credentials: 'include' }),
+        fetch('/api/voice/tags', { credentials: 'include' }),
       ]);
       if (callsRes.ok) {
         const data = await callsRes.json();
@@ -53,6 +69,10 @@ export const VoiceCalling: React.FC = () => {
       }
       if (setRes.ok) setSettings(await setRes.json());
       if (campRes.ok) setCampaigns(await campRes.json());
+      if (tagsRes.ok) {
+        const rows = await tagsRes.json();
+        setAvailableTags(Array.isArray(rows) ? rows : []);
+      }
     } catch {
       setStatusMsg('Failed to load voice calling data.');
     }
@@ -79,7 +99,7 @@ export const VoiceCalling: React.FC = () => {
   }, [selectedCall?.call.id, selectedCall?.call.status]);
 
   const openCallDetails = async (id: string) => {
-    const res = await fetch(`/api/voice/calls/${id}`);
+    const res = await fetch(`/api/voice/calls/${id}`, { credentials: 'include' });
     if (res.ok) {
       setSelectedCall(await res.json());
     }
@@ -166,31 +186,47 @@ export const VoiceCalling: React.FC = () => {
             Jainam Tours &amp; Travellers — Multilingual AI Travel Sales &amp; Booking Assistant
           </p>
         </div>
-        <form onSubmit={handleOutboundCall} style={{ display: 'flex', gap: 8 }}>
-          <input
-            type="text"
-            placeholder="+91 98765 43210"
-            value={outboundPhone}
-            onChange={(e) => setOutboundPhone(e.target.value)}
-            style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #d6cbb5' }}
-          />
-          <button
-            type="submit"
-            disabled={outboundPending}
+        {canWrite ? (
+          <form onSubmit={handleOutboundCall} style={{ display: 'flex', gap: 8 }}>
+            <input
+              type="text"
+              placeholder="+91 98765 43210"
+              value={outboundPhone}
+              onChange={(e) => setOutboundPhone(e.target.value)}
+              style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #d6cbb5' }}
+            />
+            <button
+              type="submit"
+              disabled={outboundPending}
+              style={{
+                padding: '8px 16px',
+                borderRadius: 6,
+                background: '#C59B38',
+                color: '#fff',
+                fontWeight: 600,
+                border: 'none',
+                cursor: outboundPending ? 'not-allowed' : 'pointer',
+                opacity: outboundPending ? 0.7 : 1,
+              }}
+            >
+              {outboundPending ? 'Starting...' : 'Start AI Call'}
+            </button>
+          </form>
+        ) : (
+          <span
             style={{
-              padding: '8px 16px',
-              borderRadius: 6,
-              background: '#C59B38',
-              color: '#fff',
+              padding: '6px 12px',
+              borderRadius: 999,
+              fontSize: 12,
               fontWeight: 600,
-              border: 'none',
-              cursor: outboundPending ? 'not-allowed' : 'pointer',
-              opacity: outboundPending ? 0.7 : 1,
+              background: '#f1f5f9',
+              color: '#475569',
+              border: '1px solid #cbd5e1',
             }}
           >
-            {outboundPending ? 'Starting...' : 'Start AI Call'}
-          </button>
-        </form>
+            Read-Only Access
+          </span>
+        )}
       </div>
 
       {statusMsg &&
@@ -256,6 +292,7 @@ export const VoiceCalling: React.FC = () => {
 
       {tab === 'overview' && (
         <VoiceOverviewTab
+          availableTags={availableTags}
           onOpenCallDetails={(id) => void openCallDetails(id)}
           onNavigateTab={(nextTab) => setTab(nextTab)}
         />
@@ -272,6 +309,7 @@ export const VoiceCalling: React.FC = () => {
       {tab === 'history' && (
         <VoiceHistoryTab
           agentName={settings?.agentName}
+          availableTags={availableTags}
           onOpenCallDetails={(id) => void openCallDetails(id)}
         />
       )}
@@ -288,6 +326,8 @@ export const VoiceCalling: React.FC = () => {
       {tab === 'campaigns' && (
         <VoiceCampaignsTab
           campaigns={campaigns}
+          availableTags={availableTags}
+          onTagsChanged={() => void loadTags()}
           onRefresh={() => void loadAll()}
           onStatusMessage={(msg) => setStatusMsg(msg)}
         />
@@ -295,11 +335,13 @@ export const VoiceCalling: React.FC = () => {
 
       {tab === 'reports' && <VoiceReportsTab />}
 
-      {tab === 'intelligence' && <VoiceConversationIntelligenceTab />}
+      {tab === 'intelligence' && <VoiceConversationIntelligenceTab availableTags={availableTags} />}
 
       {selectedCall && (
         <VoiceCallDetailsModal
           data={selectedCall}
+          availableTags={availableTags}
+          onTagsChanged={() => void loadTags()}
           onClose={() => setSelectedCall(null)}
           onRefresh={() => {
             void openCallDetails(selectedCall.call.id);

@@ -2,6 +2,8 @@ import { Module, forwardRef } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { CrmTeamMember } from './entities/crm-team-member.entity';
 import { CrmContact } from './entities/crm-contact.entity';
+import { CrmTag } from './entities/crm-tag.entity';
+import { CrmContactTag } from './entities/crm-contact-tag.entity';
 import { CrmLeadActivity } from './entities/crm-lead-activity.entity';
 import { TravelPackage } from './entities/travel-package.entity';
 import { CrmQuotation } from './entities/crm-quotation.entity';
@@ -40,6 +42,8 @@ import { CrmController } from './crm.controller';
       [
         CrmTeamMember,
         CrmContact,
+        CrmTag,
+        CrmContactTag,
         CrmLeadActivity,
         TravelPackage,
         CrmQuotation,

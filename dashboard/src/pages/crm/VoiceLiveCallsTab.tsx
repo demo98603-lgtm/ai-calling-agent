@@ -12,6 +12,7 @@ import {
   Search,
   Eye,
 } from 'lucide-react';
+import { TagBadgeList, useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
 export interface LiveVoiceCallItem {
   id: string;
@@ -32,6 +33,8 @@ export interface LiveVoiceCallItem {
   answeredAt?: string | null;
   endedAt?: string | null;
   createdAt: string;
+  tags?: VoiceTagItem[];
+  contactTags?: VoiceTagItem[];
 }
 
 interface VoiceLiveCallsTabProps {
@@ -70,6 +73,7 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
   onOpenCallDetails,
   onStatusMessage,
 }) => {
+  const { canWrite } = useVoiceRolePermissions();
   const [calls, setCalls] = useState<LiveVoiceCallItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -88,6 +92,7 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
 
   const inFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedSearch(searchInput.trim()), 300);
@@ -108,6 +113,7 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
       const controller = new AbortController();
       abortRef.current = controller;
       inFlightRef.current = true;
+      const seq = ++requestSeqRef.current;
       if (manual) setRefreshing(true);
 
       try {
@@ -123,10 +129,13 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
         if (debouncedSearch) params.set('search', debouncedSearch);
 
         const res = await fetch(`/api/voice/calls?${params.toString()}`, {
+          credentials: 'include',
           signal: controller.signal,
         });
+        if (seq !== requestSeqRef.current) return;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
+        if (seq !== requestSeqRef.current) return;
         const raw: LiveVoiceCallItem[] = Array.isArray(data.items) ? data.items : [];
         // Deduplicate by unique call id
         const map = new Map<string, LiveVoiceCallItem>();
@@ -440,7 +449,12 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
                 return (
                   <tr key={c.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
                     <td style={{ padding: '12px 14px', fontWeight: 600, color: '#0f172a' }}>
-                      {c.customerName || 'Unknown Caller'}
+                      <div>{c.customerName || 'Unknown Caller'}</div>
+                      {((c.tags && c.tags.length > 0) || (c.contactTags && c.contactTags.length > 0)) && (
+                        <div style={{ marginTop: 4 }}>
+                          <TagBadgeList tags={c.tags} contactTags={c.contactTags} maxVisible={2} />
+                        </div>
+                      )}
                     </td>
                     <td style={{ padding: '12px 14px', color: '#334155', fontFamily: 'monospace' }}>
                       {c.phoneNumber}
@@ -511,26 +525,28 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
                           <Eye size={13} />
                           Details
                         </button>
-                        <button
-                          onClick={() => void handleEndCall(c)}
-                          disabled={endingId === c.id}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 4,
-                            padding: '5px 10px',
-                            borderRadius: 6,
-                            border: '1px solid #fecaca',
-                            background: '#fef2f2',
-                            color: '#b91c1c',
-                            fontSize: 12,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <PhoneOff size={13} />
-                          {endingId === c.id ? 'Ending...' : 'End'}
-                        </button>
+                        {canWrite && (
+                          <button
+                            onClick={() => void handleEndCall(c)}
+                            disabled={endingId === c.id}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 4,
+                              padding: '5px 10px',
+                              borderRadius: 6,
+                              border: '1px solid #fecaca',
+                              background: '#fef2f2',
+                              color: '#b91c1c',
+                              fontSize: 12,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <PhoneOff size={13} />
+                            {endingId === c.id ? 'Ending...' : 'End'}
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

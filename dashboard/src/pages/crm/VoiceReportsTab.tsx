@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   Download,
@@ -8,7 +8,8 @@ import {
 
 interface ReportsSummary {
   generatedAt: string;
-  period: { startDate: string; endDate: string };
+  timezone?: string;
+  period: { startDate: string; endDate: string; startUtc?: string; endUtc?: string };
   kpis: {
     totalCalls: number;
     answeredCalls: number;
@@ -36,6 +37,22 @@ interface ReportsSummary {
     avgDurationSeconds: number;
     qualifiedLeads: number;
   }>;
+  outcomeBreakdown: Array<{
+    outcome: string;
+    count: number;
+    percentage: number;
+  }>;
+  agentBreakdown: Array<{
+    agentId: string | null;
+    agentName: string;
+    totalCalls: number;
+    answeredCalls: number;
+    completedCalls: number;
+    failedCalls: number;
+    avgDurationSeconds: number;
+    qualifiedLeads: number;
+    percentage: number;
+  }>;
   durationBuckets: {
     under30s: number;
     s30to60: number;
@@ -53,22 +70,17 @@ interface ReportsSummary {
     missed: number;
     failed: number;
   }>;
-  agentPerformance: {
-    agentName: string;
-    totalCalls: number;
-    answeredCalls: number;
-    completedCalls: number;
-    transferredCalls: number;
-    failedCalls: number;
-    avgDurationSeconds: number;
-    qualifiedLeads: number;
-    completionRate: number;
-  };
   campaigns: Array<{
     id: string;
     name: string;
     objective: string;
     status: string;
+    periodCalls: number;
+    periodAnswered: number;
+    periodCompleted: number;
+    periodFailed: number;
+    periodQualified: number;
+    lifetimeTotalContacts: number;
     answeredCount: number;
     qualifiedCount: number;
     failedCount: number;
@@ -95,6 +107,7 @@ export const VoiceReportsTab: React.FC = () => {
   const [campaignId, setCampaignId] = useState('all');
   const [language, setLanguage] = useState('all');
   const [status, setStatus] = useState('all');
+  const requestSeqRef = useRef(0);
 
   const buildParams = useCallback(() => {
     const p = new URLSearchParams({
@@ -112,18 +125,48 @@ export const VoiceReportsTab: React.FC = () => {
   }, [range, startDate, endDate, direction, campaignId, language, status]);
 
   const loadReports = useCallback(async () => {
+    if (range === 'custom') {
+      if (!startDate || !endDate) {
+        setError('Please select both Start Date and End Date for a custom range.');
+        setLoading(false);
+        return;
+      }
+      if (startDate > endDate) {
+        setError('Start Date cannot be after End Date.');
+        setLoading(false);
+        return;
+      }
+    }
+
+    const seq = ++requestSeqRef.current;
+    const controller = new AbortController();
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/voice/reports/summary?${buildParams().toString()}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      setData(await res.json());
+      const res = await fetch(`/api/voice/reports/summary?${buildParams().toString()}`, {
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'OpenWA-Dashboard' },
+        signal: controller.signal,
+      });
+      if (seq !== requestSeqRef.current) return;
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || `HTTP ${res.status}`);
+      }
+      const json = (await res.json()) as ReportsSummary;
+      if (seq !== requestSeqRef.current) return;
+      setData(json);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
+      if ((err as Error).name === 'AbortError') return;
+      setData(null);
       setError((err as Error).message || 'Failed to load reports');
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [buildParams]);
+  }, [buildParams, range, startDate, endDate]);
 
   useEffect(() => {
     void loadReports();
@@ -188,7 +231,8 @@ export const VoiceReportsTab: React.FC = () => {
             Reports &amp; Analytics
           </h2>
           <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
-            Last Updated: {data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : 'Loading...'}
+            Last Updated: {data?.generatedAt ? new Date(data.generatedAt).toLocaleString() : '—'}
+            {data?.period ? ` • Period (IST): ${data.period.startDate} to ${data.period.endDate}` : ''}
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
@@ -296,8 +340,15 @@ export const VoiceReportsTab: React.FC = () => {
       </div>
 
       {error && (
-        <div style={{ padding: 20, background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, color: '#b91c1c' }}>
-          Error loading reports: {error}
+        <div style={{ padding: 20, background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, color: '#b91c1c', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <span>Error loading reports: {error}</span>
+          <button
+            type="button"
+            onClick={() => void loadReports()}
+            style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #fca5a5', background: '#fff', color: '#b91c1c', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -307,6 +358,11 @@ export const VoiceReportsTab: React.FC = () => {
         </div>
       ) : data ? (
         <>
+          {data.kpis.totalCalls === 0 && (
+            <div style={{ padding: 14, background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 10, color: '#475569', fontSize: 13 }}>
+              No calls recorded for the selected filters and date range ({data.period.startDate} to {data.period.endDate} IST).
+            </div>
+          )}
           {/* 12 KPI Cards */}
           <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(175px, 1fr))', gap: 12 }}>
             {[
@@ -315,7 +371,7 @@ export const VoiceReportsTab: React.FC = () => {
               { label: 'Missed Calls', val: data.kpis.missedCalls },
               { label: 'Failed Calls', val: data.kpis.failedCalls },
               { label: 'Completed Calls', val: data.kpis.completedCalls },
-              { label: 'Avg Call Duration', val: formatDuration(data.kpis.avgDurationSeconds) },
+              { label: 'Avg Answered Duration', val: formatDuration(data.kpis.avgDurationSeconds) },
               { label: 'Total Talk Time', val: formatDuration(data.kpis.totalTalkSeconds) },
               { label: 'Answer Rate', val: `${data.kpis.answerRate}%` },
               { label: 'Qualified Leads', val: data.kpis.qualifiedLeads },
@@ -394,9 +450,63 @@ export const VoiceReportsTab: React.FC = () => {
             </table>
           </div>
 
+          {/* Calls by Outcome & Calls by Agent */}
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
+            <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, padding: 16 }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#0f172a' }}>Calls by Outcome</h3>
+              {(data.outcomeBreakdown || []).length === 0 ? (
+                <div style={{ fontSize: 13, color: '#64748b', padding: '12px 0' }}>No outcome data in this period.</div>
+              ) : (
+                <div style={{ display: 'grid', gap: 10 }}>
+                  {data.outcomeBreakdown.map((o) => (
+                    <div key={o.outcome} style={{ fontSize: 13 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                        <span style={{ fontWeight: 600, color: '#0f172a' }}>{o.outcome}</span>
+                        <span style={{ color: '#475569' }}>{o.count} ({o.percentage}%)</span>
+                      </div>
+                      <div style={{ height: 6, background: '#f1f5f9', borderRadius: 999, overflow: 'hidden' }}>
+                        <div style={{ height: '100%', width: `${Math.min(100, o.percentage)}%`, background: '#2563eb', borderRadius: 999 }} />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, padding: 16, overflowX: 'auto' }}>
+              <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#0f172a' }}>Calls by Agent</h3>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                <thead>
+                  <tr style={{ background: '#f8fafc', textAlign: 'left', color: '#475569' }}>
+                    <th style={{ padding: 8 }}>Agent</th>
+                    <th style={{ padding: 8 }}>Calls</th>
+                    <th style={{ padding: 8 }}>Answered</th>
+                    <th style={{ padding: 8 }}>Qualified</th>
+                    <th style={{ padding: 8 }}>Avg Dur</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(data.agentBreakdown || []).length === 0 ? (
+                    <tr><td colSpan={5} style={{ padding: 12, textAlign: 'center', color: '#64748b' }}>No agent activity in this period.</td></tr>
+                  ) : (
+                    data.agentBreakdown.map((a) => (
+                      <tr key={a.agentId || '__unassigned__'} style={{ borderTop: '1px solid #f1f5f9' }}>
+                        <td style={{ padding: 8, fontWeight: 600 }}>{a.agentName}</td>
+                        <td style={{ padding: 8 }}>{a.totalCalls} ({a.percentage}%)</td>
+                        <td style={{ padding: 8 }}>{a.answeredCalls}</td>
+                        <td style={{ padding: 8 }}>{a.qualifiedLeads}</td>
+                        <td style={{ padding: 8 }}>{formatDuration(a.avgDurationSeconds)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           {/* Daily Trends */}
           <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, padding: 16, overflowX: 'auto' }}>
-            <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#0f172a' }}>Date-wise Call Trends</h3>
+            <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#0f172a' }}>Date-wise Call Trends (Asia/Kolkata)</h3>
             <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
               <thead>
                 <tr style={{ background: '#f8fafc', textAlign: 'left', color: '#475569' }}>
@@ -422,6 +532,43 @@ export const VoiceReportsTab: React.FC = () => {
                       <td style={{ padding: 10, color: '#047857' }}>{d.answered}</td>
                       <td style={{ padding: 10, color: '#b45309' }}>{d.missed}</td>
                       <td style={{ padding: 10, color: '#b91c1c' }}>{d.failed}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Campaign Performance (Selected Period vs Lifetime) */}
+          <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, padding: 16, overflowX: 'auto' }}>
+            <h3 style={{ margin: '0 0 12px', fontSize: 15, color: '#0f172a' }}>Campaign Metrics (Selected Period vs Lifetime)</h3>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr style={{ background: '#f8fafc', textAlign: 'left', color: '#475569' }}>
+                  <th style={{ padding: 8 }}>Campaign</th>
+                  <th style={{ padding: 8 }}>Status</th>
+                  <th style={{ padding: 8 }}>Period Calls</th>
+                  <th style={{ padding: 8 }}>Period Answered</th>
+                  <th style={{ padding: 8 }}>Period Qualified</th>
+                  <th style={{ padding: 8 }}>Period Failed</th>
+                  <th style={{ padding: 8 }}>Lifetime Completed</th>
+                  <th style={{ padding: 8 }}>Lifetime Failed</th>
+                </tr>
+              </thead>
+              <tbody>
+                {(data.campaigns || []).length === 0 ? (
+                  <tr><td colSpan={8} style={{ padding: 12, textAlign: 'center', color: '#64748b' }}>No campaigns found.</td></tr>
+                ) : (
+                  data.campaigns.map((c) => (
+                    <tr key={c.id} style={{ borderTop: '1px solid #f1f5f9' }}>
+                      <td style={{ padding: 8, fontWeight: 600 }}>{c.name}</td>
+                      <td style={{ padding: 8 }}>{c.status}</td>
+                      <td style={{ padding: 8 }}>{c.periodCalls}</td>
+                      <td style={{ padding: 8 }}>{c.periodAnswered}</td>
+                      <td style={{ padding: 8 }}>{c.periodQualified}</td>
+                      <td style={{ padding: 8 }}>{c.periodFailed}</td>
+                      <td style={{ padding: 8 }}>{c.completedCount}</td>
+                      <td style={{ padding: 8 }}>{c.failedCount}</td>
                     </tr>
                   ))
                 )}

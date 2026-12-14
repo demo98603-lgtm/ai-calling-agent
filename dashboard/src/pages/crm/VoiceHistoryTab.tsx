@@ -8,6 +8,7 @@ import {
   Search,
   XCircle,
 } from 'lucide-react';
+import { TagBadgeList, TagFilterBar, useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
 interface HistoryCallItem {
   id: string;
@@ -21,7 +22,10 @@ interface HistoryCallItem {
   conversationStage: string;
   durationSeconds: number;
   outcome?: string | null;
+  archivedAt?: string | null;
   createdAt: string;
+  tags?: VoiceTagItem[];
+  contactTags?: VoiceTagItem[];
 }
 
 interface HistoryStats {
@@ -34,6 +38,7 @@ interface HistoryStats {
 
 interface VoiceHistoryTabProps {
   agentName?: string;
+  availableTags?: VoiceTagItem[];
   onOpenCallDetails: (id: string) => void;
 }
 
@@ -57,8 +62,10 @@ const formatDuration = (seconds: number): string => {
 
 export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
   agentName = 'Jainam AI',
+  availableTags = [],
   onOpenCallDetails,
 }) => {
+  const { canWrite } = useVoiceRolePermissions();
   const [items, setItems] = useState<HistoryCallItem[]>([]);
   const [total, setTotal] = useState(0);
   const [stats, setStats] = useState<HistoryStats>({
@@ -81,6 +88,10 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
   const [endDate, setEndDate] = useState('');
   const [sortBy, setSortBy] = useState<'createdAt' | 'durationSeconds'>('createdAt');
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'any' | 'all'>('any');
+  const [includeArchived, setIncludeArchived] = useState(false);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [pageSize, setPageSize] = useState(25);
 
@@ -105,6 +116,13 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
       if (debouncedSearch) p.set('search', debouncedSearch);
       if (startDate) p.set('startDate', startDate);
       if (endDate) p.set('endDate', endDate);
+      if (selectedTagIds.length > 0) {
+        p.set('tagIds', selectedTagIds.join(','));
+        p.set('tagMatch', tagMatchMode);
+      }
+      if (includeArchived) {
+        p.set('includeArchived', 'true');
+      }
       if (!forExport) {
         p.set('includeStats', 'true');
         p.set('take', String(pageSize));
@@ -122,6 +140,9 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
       debouncedSearch,
       startDate,
       endDate,
+      selectedTagIds,
+      tagMatchMode,
+      includeArchived,
       pageSize,
       page,
     ],
@@ -131,7 +152,7 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`/api/voice/calls?${buildQueryParams(false).toString()}`);
+      const res = await fetch(`/api/voice/calls?${buildQueryParams(false).toString()}`, { credentials: 'include' });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setItems(Array.isArray(data.items) ? data.items : []);
@@ -148,6 +169,34 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
     void loadHistory();
   }, [loadHistory]);
 
+  const handleArchiveToggle = async (c: HistoryCallItem) => {
+    if (archivingId) return;
+    const isArchived = Boolean(c.archivedAt);
+    const msg = isArchived
+      ? `Restore archived call with ${c.customerName || c.phoneNumber}?`
+      : `Archive call with ${c.customerName || c.phoneNumber}? (Reversible: transcript & CRM data are preserved and can be restored anytime.)`;
+    if (!window.confirm(msg)) return;
+    setArchivingId(c.id);
+    setError(null);
+    try {
+      const action = isArchived ? 'restore' : 'archive';
+      const res = await fetch(`/api/voice/calls/${c.id}/${action}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'X-Requested-With': 'OpenWA-Dashboard' },
+      });
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.message || `Failed to ${action} call`);
+      }
+      await loadHistory();
+    } catch (err) {
+      setError((err as Error).message || 'Archive operation failed');
+    } finally {
+      setArchivingId(null);
+    }
+  };
+
   const clearFilters = () => {
     setSearchInput('');
     setDebouncedSearch('');
@@ -159,6 +208,8 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
     setEndDate('');
     setSortBy('createdAt');
     setSortOrder('DESC');
+    setSelectedTagIds([]);
+    setTagMatchMode('any');
     setPage(0);
   };
 
@@ -399,6 +450,17 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
           <option value="durationSeconds:DESC">Longest First</option>
           <option value="durationSeconds:ASC">Shortest First</option>
         </select>
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 600, color: '#334155', cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={includeArchived}
+            onChange={(e) => {
+              setIncludeArchived(e.target.checked);
+              setPage(0);
+            }}
+          />
+          Show Archived
+        </label>
         <button
           onClick={clearFilters}
           style={{
@@ -418,6 +480,19 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
           <XCircle size={13} />
           Clear
         </button>
+        <TagFilterBar
+          availableTags={availableTags}
+          selectedTagIds={selectedTagIds}
+          matchMode={tagMatchMode}
+          onChangeTags={(ids) => {
+            setSelectedTagIds(ids);
+            setPage(0);
+          }}
+          onChangeMatchMode={(m) => {
+            setTagMatchMode(m);
+            setPage(0);
+          }}
+        />
       </div>
 
       {/* Table */}
@@ -442,6 +517,7 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>Call Status</th>
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>Language</th>
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>Duration</th>
+                <th style={{ padding: '12px 14px', fontWeight: 600 }}>Tags</th>
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>AI Agent</th>
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>Call Date</th>
                 <th style={{ padding: '12px 14px', fontWeight: 600 }}>Actions</th>
@@ -450,13 +526,13 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: 28, textAlign: 'center', color: '#64748b' }}>
+                  <td colSpan={10} style={{ padding: 28, textAlign: 'center', color: '#64748b' }}>
                     Loading call history...
                   </td>
                 </tr>
               ) : items.length === 0 ? (
                 <tr>
-                  <td colSpan={9} style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>
+                  <td colSpan={10} style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>
                     No calls match your current filters.
                   </td>
                 </tr>
@@ -496,6 +572,11 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
                         >
                           {c.status.replace(/_/g, ' ')}
                         </span>
+                        {c.archivedAt && (
+                          <span style={{ marginLeft: 6, padding: '2px 6px', borderRadius: 999, fontSize: 10, fontWeight: 600, background: '#fef3c7', color: '#92400e' }}>
+                            Archived
+                          </span>
+                        )}
                       </td>
                       <td style={{ padding: '12px 14px', textTransform: 'uppercase', fontSize: 12, fontWeight: 600 }}>
                         {c.language || 'N/A'}
@@ -503,30 +584,54 @@ export const VoiceHistoryTab: React.FC<VoiceHistoryTabProps> = ({
                       <td style={{ padding: '12px 14px', fontFamily: 'monospace' }}>
                         {formatDuration(c.durationSeconds)}
                       </td>
+                      <td style={{ padding: '12px 14px' }}>
+                        <TagBadgeList tags={c.tags} contactTags={c.contactTags} maxVisible={2} />
+                      </td>
                       <td style={{ padding: '12px 14px', color: '#334155' }}>{agentName}</td>
                       <td style={{ padding: '12px 14px', color: '#64748b', fontSize: 12 }}>
                         {c.createdAt ? new Date(c.createdAt).toLocaleString() : 'N/A'}
                       </td>
                       <td style={{ padding: '12px 14px' }}>
-                        <button
-                          onClick={() => onOpenCallDetails(c.id)}
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 5,
-                            padding: '5px 10px',
-                            borderRadius: 6,
-                            border: '1px solid #cbd5e1',
-                            background: '#fff',
-                            color: '#0f172a',
-                            fontSize: 12,
-                            fontWeight: 600,
-                            cursor: 'pointer',
-                          }}
-                        >
-                          <Eye size={13} />
-                          View Details
-                        </button>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <button
+                            onClick={() => onOpenCallDetails(c.id)}
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              padding: '5px 10px',
+                              borderRadius: 6,
+                              border: '1px solid #cbd5e1',
+                              background: '#fff',
+                              color: '#0f172a',
+                              fontSize: 12,
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Eye size={13} />
+                            View Details
+                          </button>
+                          {canWrite && (
+                            <button
+                              type="button"
+                              disabled={archivingId === c.id}
+                              onClick={() => void handleArchiveToggle(c)}
+                              style={{
+                                padding: '5px 10px',
+                                borderRadius: 6,
+                                border: c.archivedAt ? '1px solid #bbf7d0' : '1px solid #fde68a',
+                                background: c.archivedAt ? '#f0fdf4' : '#fffbeb',
+                                color: c.archivedAt ? '#166534' : '#92400e',
+                                fontSize: 12,
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {archivingId === c.id ? '...' : c.archivedAt ? 'Restore' : 'Archive'}
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );

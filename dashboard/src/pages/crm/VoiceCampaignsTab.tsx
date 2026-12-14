@@ -11,6 +11,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
+import { RecordTagEditor, TagBadgeList, TagFilterBar, useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
 export interface VoiceCampaignItem {
   id: string;
@@ -29,11 +30,14 @@ export interface VoiceCampaignItem {
   qualifiedCount: number;
   failedCount?: number;
   activityLog?: Array<{ action: string; at: string; details?: string }>;
+  tags?: VoiceTagItem[];
   createdAt?: string;
 }
 
 interface VoiceCampaignsTabProps {
   campaigns: VoiceCampaignItem[];
+  availableTags?: VoiceTagItem[];
+  onTagsChanged?: () => void;
   onRefresh: () => void;
   onStatusMessage: (msg: string) => void;
 }
@@ -50,11 +54,16 @@ const STATUS_STYLE: Record<string, { bg: string; color: string; border: string }
 
 export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
   campaigns,
+  availableTags = [],
+  onTagsChanged,
   onRefresh,
   onStatusMessage,
 }) => {
+  const { canWrite, isAdmin } = useVoiceRolePermissions();
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'any' | 'all'>('any');
   const [showWizard, setShowWizard] = useState(false);
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
   const [detailsCampaign, setDetailsCampaign] = useState<{
@@ -62,6 +71,70 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
     calls: Array<{ id: string; phoneNumber: string; customerName?: string; status: string; durationSeconds: number }>;
   } | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [editCampaign, setEditCampaign] = useState<VoiceCampaignItem | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editObjective, setEditObjective] = useState('');
+  const [editSegment, setEditSegment] = useState('all_leads');
+  const [editMaxRetries, setEditMaxRetries] = useState(2);
+  const [editRetryDelay, setEditRetryDelay] = useState(60);
+  const [editScheduleAt, setEditScheduleAt] = useState('');
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<string | null>(null);
+
+  const openEditModal = (c: VoiceCampaignItem) => {
+    setEditCampaign(c);
+    setEditName(c.name || '');
+    setEditDesc(c.description || '');
+    setEditObjective(c.objective || 'Lead Qualification');
+    setEditSegment(c.segment || 'all_leads');
+    setEditMaxRetries(typeof c.maxRetries === 'number' ? c.maxRetries : 2);
+    setEditRetryDelay(typeof c.retryDelayMinutes === 'number' ? c.retryDelayMinutes : 60);
+    setEditScheduleAt(c.scheduleAt ? String(c.scheduleAt).slice(0, 16) : '');
+    setEditError(null);
+  };
+
+  const handleSaveCampaignEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editCampaign || editSaving) return;
+    if (editName.trim().length < 2) {
+      setEditError('Campaign name must be at least 2 characters.');
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        name: editName.trim(),
+        description: editDesc.trim() || null,
+        objective: editObjective.trim(),
+      };
+      if (editCampaign.status !== 'running') {
+        payload.segment = editSegment;
+        payload.maxRetries = editMaxRetries;
+        payload.retryDelayMinutes = editRetryDelay;
+        payload.scheduleAt = editScheduleAt ? new Date(editScheduleAt).toISOString() : null;
+      }
+      const res = await fetch(`/api/voice/campaigns/${editCampaign.id}`, {
+        method: 'PATCH',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenWA-Dashboard' },
+        body: JSON.stringify(payload),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setEditError(Array.isArray(body.message) ? body.message.join(', ') : body.message || 'Failed to update campaign.');
+        return;
+      }
+      setEditCampaign(null);
+      onStatusMessage('Campaign updated.');
+      onRefresh();
+    } catch {
+      setEditError('Failed to update campaign.');
+    } finally {
+      setEditSaving(false);
+    }
+  };
 
   // Wizard form state
   const [name, setName] = useState('');
@@ -108,9 +181,17 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
     return campaigns.filter((c) => {
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (search.trim() && !c.name.toLowerCase().includes(search.trim().toLowerCase())) return false;
+      if (selectedTagIds.length > 0) {
+        const cTagIds = new Set((c.tags || []).map((t) => t.id));
+        const ok =
+          tagMatchMode === 'all'
+            ? selectedTagIds.every((id) => cTagIds.has(id))
+            : selectedTagIds.some((id) => cTagIds.has(id));
+        if (!ok) return false;
+      }
       return true;
     });
-  }, [campaigns, statusFilter, search]);
+  }, [campaigns, statusFilter, search, selectedTagIds, tagMatchMode]);
 
   const handleAction = async (id: string, action: 'launch' | 'pause' | 'resume' | 'cancel' | 'delete') => {
     const confirmMsg: Record<string, string> = {
@@ -225,25 +306,27 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
             <RefreshCw size={14} />
             Refresh
           </button>
-          <button
-            onClick={() => setShowWizard(true)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              padding: '8px 16px',
-              borderRadius: 8,
-              border: 'none',
-              background: '#2563eb',
-              color: '#fff',
-              fontSize: 13,
-              fontWeight: 600,
-              cursor: 'pointer',
-            }}
-          >
-            <Plus size={15} />
-            Create Campaign
-          </button>
+          {canWrite && (
+            <button
+              onClick={() => setShowWizard(true)}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '8px 16px',
+                borderRadius: 8,
+                border: 'none',
+                background: '#2563eb',
+                color: '#fff',
+                fontSize: 13,
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              <Plus size={15} />
+              Create Campaign
+            </button>
+          )}
         </div>
       </div>
 
@@ -297,6 +380,13 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
           <option value="completed">Completed</option>
           <option value="cancelled">Cancelled</option>
         </select>
+        <TagFilterBar
+          availableTags={availableTags}
+          selectedTagIds={selectedTagIds}
+          matchMode={tagMatchMode}
+          onChangeTags={setSelectedTagIds}
+          onChangeMatchMode={setTagMatchMode}
+        />
       </div>
 
       {/* Table */}
@@ -307,6 +397,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
               <th style={{ padding: '12px 14px' }}>Campaign Name</th>
               <th style={{ padding: '12px 14px' }}>Objective</th>
               <th style={{ padding: '12px 14px' }}>Segment</th>
+              <th style={{ padding: '12px 14px' }}>Tags</th>
               <th style={{ padding: '12px 14px' }}>Answered</th>
               <th style={{ padding: '12px 14px' }}>Qualified</th>
               <th style={{ padding: '12px 14px' }}>Status</th>
@@ -316,7 +407,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
           <tbody>
             {filtered.length === 0 ? (
               <tr>
-                <td colSpan={7} style={{ padding: 32, textAlign: 'center', color: '#64748b' }}>
+                <td colSpan={8} style={{ padding: 32, textAlign: 'center', color: '#64748b' }}>
                   No campaigns found. Click &ldquo;Create Campaign&rdquo; to get started.
                 </td>
               </tr>
@@ -328,6 +419,9 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                     <td style={{ padding: '12px 14px', fontWeight: 600, color: '#0f172a' }}>{c.name}</td>
                     <td style={{ padding: '12px 14px', color: '#334155' }}>{c.objective || 'Lead Qualification'}</td>
                     <td style={{ padding: '12px 14px', color: '#475569' }}>{c.segment}</td>
+                    <td style={{ padding: '12px 14px' }}>
+                      <TagBadgeList tags={c.tags} maxVisible={2} />
+                    </td>
                     <td style={{ padding: '12px 14px' }}>{c.answeredCount || 0}</td>
                     <td style={{ padding: '12px 14px' }}>{c.qualifiedCount || 0}</td>
                     <td style={{ padding: '12px 14px' }}>
@@ -354,7 +448,17 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                         >
                           <Eye size={12} /> Details
                         </button>
-                        {(c.status === 'draft' || c.status === 'scheduled') && (
+                        {canWrite && c.status !== 'completed' && c.status !== 'cancelled' && (
+                          <button
+                            type="button"
+                            disabled={busyId === c.id}
+                            onClick={() => openEditModal(c)}
+                            style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #bfdbfe', background: '#eff6ff', color: '#1d4ed8', fontSize: 12, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                          >
+                            Edit
+                          </button>
+                        )}
+                        {canWrite && (c.status === 'draft' || c.status === 'scheduled') && (
                           <button
                             disabled={busyId === c.id}
                             onClick={() => void handleAction(c.id, 'launch')}
@@ -363,7 +467,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                             <Rocket size={12} /> Launch
                           </button>
                         )}
-                        {c.status === 'running' && (
+                        {canWrite && c.status === 'running' && (
                           <button
                             disabled={busyId === c.id}
                             onClick={() => void handleAction(c.id, 'pause')}
@@ -372,7 +476,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                             <Pause size={12} /> Pause
                           </button>
                         )}
-                        {c.status === 'paused' && (
+                        {canWrite && c.status === 'paused' && (
                           <button
                             disabled={busyId === c.id}
                             onClick={() => void handleAction(c.id, 'resume')}
@@ -381,7 +485,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                             <Play size={12} /> Resume
                           </button>
                         )}
-                        {(c.status === 'running' || c.status === 'paused' || c.status === 'scheduled') && (
+                        {canWrite && (c.status === 'running' || c.status === 'paused' || c.status === 'scheduled') && (
                           <button
                             disabled={busyId === c.id}
                             onClick={() => void handleAction(c.id, 'cancel')}
@@ -390,7 +494,7 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                             <XCircle size={12} /> Cancel
                           </button>
                         )}
-                        {c.status !== 'running' && (
+                        {isAdmin && c.status !== 'running' && (
                           <button
                             disabled={busyId === c.id}
                             onClick={() => void handleAction(c.id, 'delete')}
@@ -627,6 +731,23 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                 </button>
               </div>
 
+              <div style={{ padding: 12, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0' }}>
+                <RecordTagEditor
+                  title="Campaign Tags"
+                  endpointBase={`/api/voice/campaigns/${detailsCampaign.campaign.id}/tags`}
+                  tags={detailsCampaign.campaign.tags || []}
+                  availableTags={availableTags}
+                  onUpdated={(nextTags, createdNew) => {
+                    setDetailsCampaign((prev) =>
+                      prev ? { ...prev, campaign: { ...prev.campaign, tags: nextTags } } : prev,
+                    );
+                    if (createdNew) onTagsChanged?.();
+                    onRefresh();
+                  }}
+                  onNotify={onStatusMessage}
+                />
+              </div>
+
               <div style={{ fontSize: 13 }}>
                 <strong>Linked Calls ({detailsCampaign.calls.length})</strong>
                 {detailsCampaign.calls.length === 0 ? (
@@ -654,6 +775,123 @@ export const VoiceCampaignsTab: React.FC<VoiceCampaignsTabProps> = ({
                 </div>
               </div>
             </div>
+          </div>,
+          document.body,
+        )}
+
+      {/* Edit Campaign Modal */}
+      {editCampaign &&
+        createPortal(
+          <div
+            onClick={() => !editSaving && setEditCampaign(null)}
+            style={{ position: 'fixed', inset: 0, background: 'rgba(15,23,42,0.55)', backdropFilter: 'blur(6px)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 99999, padding: 20 }}
+          >
+            <form
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => void handleSaveCampaignEdit(e)}
+              style={{ width: 520, maxWidth: '95vw', background: '#fff', borderRadius: 14, padding: 20, display: 'grid', gap: 12 }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <h3 style={{ margin: 0, fontSize: 17 }}>Edit Campaign</h3>
+                <button type="button" onClick={() => !editSaving && setEditCampaign(null)} style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 18 }}>×</button>
+              </div>
+              {editCampaign.status === 'running' && (
+                <div style={{ padding: 8, borderRadius: 6, background: '#fffbeb', border: '1px solid #fde68a', color: '#92400e', fontSize: 12 }}>
+                  Campaign is running: execution-critical fields (segment, schedule, retries) are locked.
+                </div>
+              )}
+              {editError && (
+                <div style={{ padding: 8, borderRadius: 6, background: '#fef2f2', color: '#b91c1c', fontSize: 12 }}>{editError}</div>
+              )}
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                Campaign Name *
+                <input
+                  type="text"
+                  value={editName}
+                  onChange={(e) => setEditName(e.target.value)}
+                  style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                />
+              </label>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                Description
+                <textarea
+                  rows={2}
+                  value={editDesc}
+                  onChange={(e) => setEditDesc(e.target.value)}
+                  style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                />
+              </label>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                Objective
+                <select value={editObjective} onChange={(e) => setEditObjective(e.target.value)} style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}>
+                  <option>New Travel Enquiry</option>
+                  <option>Holiday Package Promotion</option>
+                  <option>Lead Qualification</option>
+                  <option>Follow-up Calling</option>
+                  <option>Booking Confirmation</option>
+                  <option>Customer Feedback</option>
+                </select>
+              </label>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                Target Segment
+                <select
+                  value={editSegment}
+                  disabled={editCampaign.status === 'running'}
+                  onChange={(e) => setEditSegment(e.target.value)}
+                  style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1' }}
+                >
+                  <option value="all_leads">All Eligible Leads</option>
+                  <option value="new_leads">New Leads</option>
+                  <option value="interested_leads">Interested Leads</option>
+                  <option value="qualified_leads">Qualified Leads</option>
+                  <option value="follow_up_due">Follow-up Due</option>
+                </select>
+              </label>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Max Retries
+                  <input
+                    type="number"
+                    min={0}
+                    max={5}
+                    disabled={editCampaign.status === 'running'}
+                    value={editMaxRetries}
+                    onChange={(e) => setEditMaxRetries(Number(e.target.value))}
+                    style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                  />
+                </label>
+                <label style={{ fontSize: 12, fontWeight: 600 }}>
+                  Retry Delay (min)
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    disabled={editCampaign.status === 'running'}
+                    value={editRetryDelay}
+                    onChange={(e) => setEditRetryDelay(Number(e.target.value))}
+                    style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                  />
+                </label>
+              </div>
+              <label style={{ fontSize: 12, fontWeight: 600 }}>
+                Schedule Date &amp; Time
+                <input
+                  type="datetime-local"
+                  disabled={editCampaign.status === 'running'}
+                  value={editScheduleAt}
+                  onChange={(e) => setEditScheduleAt(e.target.value)}
+                  style={{ width: '100%', padding: 8, marginTop: 4, borderRadius: 6, border: '1px solid #cbd5e1', boxSizing: 'border-box' }}
+                />
+              </label>
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+                <button type="button" disabled={editSaving} onClick={() => setEditCampaign(null)} style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid #cbd5e1', background: '#fff', cursor: 'pointer' }}>
+                  Cancel
+                </button>
+                <button type="submit" disabled={editSaving} style={{ padding: '8px 16px', borderRadius: 8, border: 'none', background: '#2563eb', color: '#fff', fontWeight: 600, cursor: 'pointer' }}>
+                  {editSaving ? 'Saving...' : 'Save Campaign'}
+                </button>
+              </div>
+            </form>
           </div>,
           document.body,
         )}

@@ -10,6 +10,7 @@ import {
   ThumbsUp,
   User,
 } from 'lucide-react';
+import { TagBadgeList, TagFilterBar, type VoiceTagItem } from './VoiceTagManager';
 
 interface CallSummaryItem {
   id: string;
@@ -20,6 +21,8 @@ interface CallSummaryItem {
   durationSeconds: number;
   summary?: string | null;
   intelligenceData?: Record<string, any> | null;
+  tags?: VoiceTagItem[];
+  contactTags?: VoiceTagItem[];
   createdAt: string;
 }
 
@@ -31,21 +34,41 @@ interface TranscriptRow {
   createdAt: string;
 }
 
-export const VoiceConversationIntelligenceTab: React.FC = () => {
+export const VoiceConversationIntelligenceTab: React.FC<{ availableTags?: VoiceTagItem[] }> = ({
+  availableTags = [],
+}) => {
   const [calls, setCalls] = useState<CallSummaryItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0);
+  const pageSize = 25;
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [tagMatchMode, setTagMatchMode] = useState<'any' | 'all'>('any');
   const [selectedId, setSelectedId] = useState<string>('');
   const [transcripts, setTranscripts] = useState<TranscriptRow[]>([]);
   const [selectedCall, setSelectedCall] = useState<CallSummaryItem | null>(null);
+  const [selectedCallTags, setSelectedCallTags] = useState<VoiceTagItem[]>([]);
+  const [selectedContactTags, setSelectedContactTags] = useState<VoiceTagItem[]>([]);
   const [analyzing, setAnalyzing] = useState(false);
   const [msg, setMsg] = useState('');
 
   const loadCalls = async () => {
-    const res = await fetch('/api/voice/calls?take=50');
+    const qs = new URLSearchParams({
+      sortBy: 'createdAt',
+      sortOrder: 'DESC',
+      take: String(pageSize),
+      skip: String(page * pageSize),
+    });
+    if (selectedTagIds.length > 0) {
+      qs.set('tagIds', selectedTagIds.join(','));
+      qs.set('tagMatch', tagMatchMode);
+    }
+    const res = await fetch(`/api/voice/calls?${qs.toString()}`, { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       const items: CallSummaryItem[] = Array.isArray(data.items) ? data.items : [];
       setCalls(items);
-      if (!selectedId && items.length > 0) {
+      setTotal(typeof data.total === 'number' ? data.total : items.length);
+      if ((!selectedId || !items.some((i) => i.id === selectedId)) && items.length > 0) {
         setSelectedId(items[0].id);
       }
     }
@@ -53,17 +76,19 @@ export const VoiceConversationIntelligenceTab: React.FC = () => {
 
   const loadCallDetail = async (id: string) => {
     if (!id) return;
-    const res = await fetch(`/api/voice/calls/${id}`);
+    const res = await fetch(`/api/voice/calls/${id}`, { credentials: 'include' });
     if (res.ok) {
       const data = await res.json();
       setSelectedCall(data.call);
+      setSelectedCallTags(Array.isArray(data.tags) ? data.tags : []);
+      setSelectedContactTags(Array.isArray(data.contactTags) ? data.contactTags : []);
       setTranscripts(Array.isArray(data.transcripts) ? data.transcripts : []);
     }
   };
 
   useEffect(() => {
     void loadCalls();
-  }, []);
+  }, [page, selectedTagIds, tagMatchMode]);
 
   useEffect(() => {
     if (selectedId) void loadCallDetail(selectedId);
@@ -157,11 +182,31 @@ export const VoiceConversationIntelligenceTab: React.FC = () => {
         </div>
       )}
 
+      {availableTags.length > 0 && (
+        <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 14px' }}>
+          <TagFilterBar
+            availableTags={availableTags}
+            selectedTagIds={selectedTagIds}
+            matchMode={tagMatchMode}
+            onChangeTags={(ids) => {
+              setSelectedTagIds(ids);
+              setPage(0);
+            }}
+            onChangeMatchMode={(m) => {
+              setTagMatchMode(m);
+              setPage(0);
+            }}
+          />
+        </div>
+      )}
+
       {/* Main Grid */}
       <div style={{ display: 'grid', gridTemplateColumns: '280px 1fr', gap: 16, alignItems: 'start' }}>
         {/* Call List */}
         <div style={{ background: '#fff', border: '1px solid #e2e8f0', borderRadius: 12, padding: 10, maxHeight: 620, overflowY: 'auto', display: 'grid', gap: 6 }}>
-          <div style={{ fontSize: 12, fontWeight: 700, color: '#475569', padding: '4px 6px' }}>Select Call ({calls.length})</div>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#475569', padding: '4px 6px' }}>
+            Select Call ({calls.length} / {total})
+          </div>
           {calls.map((c) => {
             const st = c.intelligenceData?.status || 'not_analyzed';
             return (
@@ -179,12 +224,40 @@ export const VoiceConversationIntelligenceTab: React.FC = () => {
               >
                 <div style={{ fontSize: 13, fontWeight: 600, color: '#0f172a' }}>{c.customerName || 'Unknown Caller'}</div>
                 <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>{c.phoneNumber} • {c.status}</div>
+                {((c.tags && c.tags.length > 0) || (c.contactTags && c.contactTags.length > 0)) && (
+                  <div style={{ marginTop: 4 }}>
+                    <TagBadgeList tags={c.tags} contactTags={c.contactTags} maxVisible={2} />
+                  </div>
+                )}
                 <div style={{ fontSize: 11, marginTop: 4, color: st === 'completed' ? '#047857' : '#64748b' }}>
                   Analysis: {st.replace(/_/g, ' ')}
                 </div>
               </button>
             );
           })}
+          {total > pageSize && (
+            <div style={{ display: 'flex', justifyContent: 'space-between', paddingTop: 6, fontSize: 12 }}>
+              <button
+                type="button"
+                disabled={page === 0}
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', cursor: page === 0 ? 'not-allowed' : 'pointer' }}
+              >
+                Prev
+              </button>
+              <span style={{ color: '#64748b', alignSelf: 'center' }}>
+                {page + 1} / {Math.max(1, Math.ceil(total / pageSize))}
+              </span>
+              <button
+                type="button"
+                disabled={(page + 1) * pageSize >= total}
+                onClick={() => setPage((p) => p + 1)}
+                style={{ padding: '4px 8px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', cursor: (page + 1) * pageSize >= total ? 'not-allowed' : 'pointer' }}
+              >
+                Next
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Intelligence Detail */}
@@ -200,6 +273,12 @@ export const VoiceConversationIntelligenceTab: React.FC = () => {
             <div style={{ fontSize: 13, color: '#334155', lineHeight: 1.5 }}>
               {intel.summary || selectedCall?.summary || 'No AI summary generated yet. Click "Analyze Call" to run Gemini analysis.'}
             </div>
+            {(selectedCallTags.length > 0 || selectedContactTags.length > 0) && (
+              <div style={{ padding: 8, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <span style={{ fontSize: 12, fontWeight: 700, color: '#334155' }}>CRM Tags (Separate from AI Labels):</span>
+                <TagBadgeList tags={selectedCallTags} contactTags={selectedContactTags} maxVisible={10} />
+              </div>
+            )}
             {intel.intent && (
               <div style={{ padding: 10, borderRadius: 8, background: '#f8fafc', border: '1px solid #e2e8f0', fontSize: 13 }}>
                 <strong>Customer Intent:</strong> {intel.intent.category} — <span style={{ color: '#475569' }}>{intel.intent.evidence}</span>

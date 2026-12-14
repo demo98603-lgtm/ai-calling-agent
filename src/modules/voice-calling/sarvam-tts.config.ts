@@ -41,9 +41,24 @@ export const GUJARATI_V4_UNVERIFIED_MESSAGE = 'Gujarati V4 voice not yet verifie
 
 /**
  * Only live-verified Bulbul V4 Flash presets tested against Sarvam AI API.
- * Gujarati V4 personas are excluded until live-verified.
  */
 export const VERIFIED_SARVAM_V4_PERSONAS: SarvamV4PersonaOption[] = [
+  {
+    id: 'pooja_gu_conversational',
+    label: 'Pooja (Gujarati, Conversational — Live Verified)',
+    languageTag: 'gu',
+    recommendedLanguages: ['gu-IN'],
+    style: 'conversational',
+    verification: 'live_verified',
+  },
+  {
+    id: 'pooja_gu_customer',
+    label: 'Pooja (Gujarati, Customer Care — Live Verified)',
+    languageTag: 'gu',
+    recommendedLanguages: ['gu-IN'],
+    style: 'customer',
+    verification: 'live_verified',
+  },
   {
     id: 'simran_en_customer',
     label: 'Simran (Indian English, Customer Care — Live Verified)',
@@ -160,7 +175,7 @@ export function validateV4PersonaId(raw?: string | null): V4PersonaValidationRes
     return {
       valid: false,
       personaId: clean,
-      error: `Speaker "${clean}" is a legacy Bulbul V3 voice ID and cannot be used with bulbul:v4-flash. Select a verified V4 persona ID (kavya_hi_conversational or simran_en_customer) or enter a valid <name>_<language>_<style> persona ID.`,
+      error: `Speaker "${clean}" is a legacy Bulbul V3 voice ID and cannot be used with bulbul:v4-flash. Select a verified V4 persona ID (pooja_gu_conversational, kavya_hi_conversational, or simran_en_customer) or enter a valid <name>_<language>_<style> persona ID.`,
     };
   }
   const match = clean.match(V4_PERSONA_FORMAT_REGEX);

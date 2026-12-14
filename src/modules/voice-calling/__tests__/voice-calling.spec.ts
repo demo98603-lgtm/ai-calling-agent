@@ -1610,8 +1610,10 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
         resolveSarvamSpeakerForModel({ model: 'bulbul:v3', rawSpeaker: 'kavya_hi_conversational' }),
       ).toThrow('incompatible with bulbul:v3');
 
-      // 3. Only live-verified Hindi and English V4 presets are exposed
+      // 3. Only live-verified Gujarati, Hindi and English V4 presets are exposed
       expect(VERIFIED_SARVAM_V4_PERSONAS.map((p: { id: string }) => p.id)).toEqual([
+        'pooja_gu_conversational',
+        'pooja_gu_customer',
         'simran_en_customer',
         'kavya_hi_conversational',
       ]);
@@ -1636,6 +1638,22 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       expect(() =>
         resolveSarvamSpeakerForModel({ model: 'bulbul:v4-flash', rawSpeaker: 'simran_gu_conversational' }),
       ).toThrow(GUJARATI_V4_UNVERIFIED_MESSAGE);
+      expect(
+        resolveSarvamSpeakerForModel({
+          model: 'bulbul:v4-flash',
+          rawSpeaker: 'pooja_gu_conversational',
+          targetLanguageCode: 'gu-IN',
+          enforceLanguageCompatibility: true,
+        }),
+      ).toMatchObject({ speaker: 'pooja_gu_conversational', verified: true });
+      expect(
+        resolveSarvamSpeakerForModel({
+          model: 'bulbul:v4-flash',
+          rawSpeaker: 'pooja_gu_customer',
+          targetLanguageCode: 'gu-IN',
+          enforceLanguageCompatibility: true,
+        }),
+      ).toMatchObject({ speaker: 'pooja_gu_customer', verified: true });
       expect(() =>
         resolveSarvamSpeakerForModel({
           model: 'bulbul:v4-flash',
@@ -1643,7 +1661,7 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
           targetLanguageCode: 'gu-IN',
           enforceLanguageCompatibility: true,
         }),
-      ).toThrow(GUJARATI_V4_UNVERIFIED_MESSAGE);
+      ).toThrow(/not compatible with gu-IN/i);
       expect(validateV4PersonaId('invalid_format').valid).toBe(false);
       expect(validateV4PersonaId('foo_xx_ads').valid).toBe(false);
       expect(() =>
@@ -1858,7 +1876,8 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
         'utf8',
       );
       expect(settingsUiSrc).not.toContain('simran_gu_conversational');
-      expect(settingsUiSrc).toContain('Gujarati V4 voice not yet verified. Please use Bulbul V3 + Priya.');
+      expect(settingsUiSrc).toContain('pooja_gu_conversational');
+      expect(settingsUiSrc).toContain('pooja_gu_customer');
       expect(settingsUiSrc).toContain('kavya_hi_conversational');
       expect(settingsUiSrc).toContain('simran_en_customer');
 

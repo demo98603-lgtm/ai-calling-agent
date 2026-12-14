@@ -96,7 +96,7 @@ type SarvamTtsModel = 'bulbul:v3' | 'bulbul:v4-flash';
 
 const SARVAM_MODELS: Array<{ id: SarvamTtsModel; label: string; badge: string }> = [
   { id: 'bulbul:v3', label: 'Bulbul V3 — Stable Default (Priya)', badge: 'Stable Default' },
-  { id: 'bulbul:v4-flash', label: 'Bulbul V4 Flash — Experimental (Hindi / English Only)', badge: 'Experimental' },
+  { id: 'bulbul:v4-flash', label: 'Bulbul V4 Flash — Experimental (Gujarati / Hindi / English)', badge: 'Experimental' },
 ];
 
 const SARVAM_V3_VOICES = [
@@ -119,9 +119,21 @@ const SARVAM_V3_VOICES = [
 export const SARVAM_V4_VERIFIED_PRESETS: Array<{
   id: string;
   label: string;
-  lang: 'hi' | 'en';
+  lang: 'gu' | 'hi' | 'en';
   compatLabel: string;
 }> = [
+  {
+    id: 'pooja_gu_conversational',
+    label: 'Pooja (Gujarati, Conversational — Live Verified)',
+    lang: 'gu',
+    compatLabel: 'Gujarati (gu-IN)',
+  },
+  {
+    id: 'pooja_gu_customer',
+    label: 'Pooja (Gujarati, Customer Care — Live Verified)',
+    lang: 'gu',
+    compatLabel: 'Gujarati (gu-IN)',
+  },
   {
     id: 'simran_en_customer',
     label: 'Simran (English — Live Verified)',

@@ -872,7 +872,7 @@ export class SarvamSttService implements OnModuleInit, OnModuleDestroy {
     url.searchParams.set('stream_type', 'fast');
     url.searchParams.set('encoding', encoding);
     url.searchParams.set('sample_rate', String(sampleRate));
-    url.searchParams.set('silence_duration_ms', String(options.silenceDurationMs ?? 550));
+    url.searchParams.set('silence_duration_ms', String(options.silenceDurationMs ?? 400));
     url.searchParams.set('min_speech_duration_ms', String(options.minSpeechDurationMs ?? 250));
     url.searchParams.set('threshold', String(options.threshold ?? 0.65));
 

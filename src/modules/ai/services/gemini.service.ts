@@ -18,6 +18,7 @@ export interface GeminiGenerateOptions {
   timeoutMs?: number;
   responseMimeType?: 'application/json' | 'text/plain';
   responseJsonSchema?: Record<string, unknown>;
+  thinkingBudget?: number;
 }
 
 export interface GeminiResponse {
@@ -206,6 +207,16 @@ export class GeminiService {
         const endpoint = `https://generativelanguage.googleapis.com/${apiVersion}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
         const controller = new AbortController();
         const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+        const bodyForCall =
+          typeof options.thinkingBudget === 'number' && apiVersion === 'v1beta' && /2\.5/.test(model)
+            ? {
+                ...requestBody,
+                generationConfig: {
+                  ...generationConfig,
+                  thinkingConfig: { thinkingBudget: options.thinkingBudget },
+                },
+              }
+            : requestBody;
 
         try {
           const response = await fetch(endpoint, {
@@ -214,7 +225,7 @@ export class GeminiService {
               'Content-Type': 'application/json',
               'x-goog-api-key': apiKey,
             },
-            body: JSON.stringify(requestBody),
+            body: JSON.stringify(bodyForCall),
             signal: controller.signal,
           });
 

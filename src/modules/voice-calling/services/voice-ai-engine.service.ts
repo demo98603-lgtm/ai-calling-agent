@@ -1158,6 +1158,36 @@ export class VoiceAiEngineService {
         ? (await this.packagesService.list({ activeOnly: true, take: 5 })).items
         : await this.searchMatchingPackages(mergedReqs);
 
+    if (isPackageQuestion && packages.length > 0) {
+      const fastPlanReply = this.buildDeterministicReply(
+        detectedLanguage,
+        mergedReqs,
+        packages,
+        false,
+        baseExisting,
+        true,
+      );
+      return {
+        replyText: this.preventRepetition(fastPlanReply, history, detectedLanguage, fastPlanReply, mergedReqs),
+        rawTranscript,
+        normalizedTranscript,
+        uncertainEntities: ambiguity.uncertainEntities,
+        needsClarification: false,
+        detectedLanguage,
+        nextStage: 'package_explain',
+        extractedRequirements: mergedReqs,
+        recommendedPackages: packages,
+        selectedPackageId: packages[0]?.id || call.selectedPackageId,
+        shouldTransferToHuman: false,
+        shouldHangup: false,
+        intent,
+        offerWhatsAppShare: false,
+        geminiFirstTokenMs: null,
+        geminiMs: 0,
+        usedFallbackReply: false,
+      };
+    }
+
     if (handover.trigger) {
       const handoverText = this.preventRepetition(
         'Certainly, I am transferring you to our senior travel executive right away and sharing your details so you do not have to repeat anything.',
@@ -1244,7 +1274,8 @@ export class VoiceAiEngineService {
           message: rawTranscript,
           temperature: 0.25,
           maxTokens: 200,
-          timeoutMs: 3200,
+          timeoutMs: 2600,
+          thinkingBudget: 0,
           responseMimeType: 'application/json',
         });
         if (geminiRes.text?.trim()) {

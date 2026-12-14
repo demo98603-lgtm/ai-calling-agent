@@ -60,6 +60,7 @@ interface MediaStreamSession {
   streamSid: string;
   ws: TwilioStreamWebSocketLike;
   sttSession: SarvamSttSession | null;
+  settings: any | null;
   upsampleState: UpsampleState;
   closed: boolean;
   turnCount: number;
@@ -84,6 +85,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
   private readonly sessionsByStreamSid = new Map<string, MediaStreamSession>();
   private readonly sessionsByCallId = new Map<string, MediaStreamSession>();
   private readonly inFlightStreamSids = new Set<string>();
+  private readonly ttsAudioCache = new Map<string, Buffer>();
   private frameIntervalMs = process.env.NODE_ENV === 'test' || process.env.JEST_WORKER_ID ? 0 : 18;
 
   constructor(
@@ -321,6 +323,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
               streamSid,
               ws,
               sttSession: null,
+              settings: null,
               upsampleState: { lastSample: 0, hasLast: false },
               closed: false,
               turnCount: 0,
@@ -357,6 +360,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
             }
 
             const settings = await this.voiceService.getOrCreateSettings().catch(() => null);
+            newSession.settings = settings;
             const sttSession = await this.sarvamStt.openSession({
               callId: call.id,
               callSid,
@@ -686,7 +690,10 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     retryCount: number;
     fallbackReason?: string;
   }> {
-    const settings = await this.voiceService.getOrCreateSettings().catch(() => null);
+    const settings = session.settings || (await this.voiceService.getOrCreateSettings().catch(() => null));
+    if (settings && !session.settings) {
+      session.settings = settings;
+    }
     const extra = (settings?.extraConfig || {}) as Record<string, any>;
     const modelCheck = resolveSarvamModel(extra.sarvamModel, { strict: false });
     let sarvamModel: SarvamTtsModel = modelCheck;
@@ -774,21 +781,27 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
       }
     };
 
+    const cacheKey = `${sarvamModel}:${speaker}:${language}:${pace}:${text.trim()}`;
+    const isTestEnv = process.env.NODE_ENV === 'test' || Boolean(process.env.JEST_WORKER_ID);
+    const cachedBuffer = !isTestEnv ? this.ttsAudioCache.get(cacheKey) : undefined;
+
     const ttsStart = performance.now();
     let retryCount = 0;
     let fallbackReason: string | undefined;
-    let audioBuffer: Buffer | null = null;
+    let audioBuffer: Buffer | null = cachedBuffer ? Buffer.from(cachedBuffer) : null;
 
-    for (let attempt = 0; attempt < 2; attempt++) {
-      retryCount = attempt;
-      const attemptRes = await requestSarvamTts(sarvamModel, speaker);
-      if (attemptRes.buffer) {
-        audioBuffer = attemptRes.buffer;
-        break;
-      }
-      fallbackReason = attemptRes.reason;
-      if (attemptRes.status && attemptRes.status >= 400 && attemptRes.status < 500 && attemptRes.status !== 429) {
-        break;
+    if (!audioBuffer) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        retryCount = attempt;
+        const attemptRes = await requestSarvamTts(sarvamModel, speaker);
+        if (attemptRes.buffer) {
+          audioBuffer = attemptRes.buffer;
+          break;
+        }
+        fallbackReason = attemptRes.reason;
+        if (attemptRes.status && attemptRes.status >= 400 && attemptRes.status < 500 && attemptRes.status !== 429) {
+          break;
+        }
       }
     }
 
@@ -809,6 +822,13 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     }
 
     const ttsMs = Math.round((performance.now() - ttsStart) * 100) / 100;
+    if (audioBuffer && !isTestEnv && !cachedBuffer && text.trim().length <= 240) {
+      if (this.ttsAudioCache.size >= 120) {
+        const oldestKey = this.ttsAudioCache.keys().next().value;
+        if (oldestKey !== undefined) this.ttsAudioCache.delete(oldestKey);
+      }
+      this.ttsAudioCache.set(cacheKey, Buffer.from(audioBuffer));
+    }
     if (!audioBuffer || session.closed) {
       if (!session.closed) {
         this.logger.warn(

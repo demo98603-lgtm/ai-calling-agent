@@ -7,6 +7,8 @@ import { createLogger } from '../../../common/services/logger.service';
 import { convertAudioToTwilioMulaw8k, chunkMulawFrames, mulaw8kToPcm16k, type UpsampleState } from '../audio/audio-transcoder';
 import {
   buildSarvamTtsRequestBody,
+  DEFAULT_SARVAM_MODEL,
+  DEFAULT_SARVAM_V3_SPEAKER,
   redactSarvamSecrets,
   resolveSarvamModel,
   resolveSarvamSpeakerForModel,
@@ -687,15 +689,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     const settings = await this.voiceService.getOrCreateSettings().catch(() => null);
     const extra = (settings?.extraConfig || {}) as Record<string, any>;
     const modelCheck = resolveSarvamModel(extra.sarvamModel, { strict: false });
-    const sarvamModel: SarvamTtsModel = modelCheck;
-    const speakerCheck = resolveSarvamSpeakerForModel({
-      model: sarvamModel,
-      rawSpeaker: extra.sarvamSpeaker as string | undefined,
-      envSpeaker: sarvamModel === 'bulbul:v3' ? process.env.SARVAM_SPEAKER : undefined,
-      strict: false,
-      enforceLanguageCompatibility: false,
-    });
-    const speaker = speakerCheck.speaker;
+    let sarvamModel: SarvamTtsModel = modelCheck;
     const pace = Math.min(2.0, Math.max(0.5, Number(settings?.speakingSpeed ?? 1.0) || 1.0));
     const language: SupportedSarvamLanguageCode = /[\u0A80-\u0AFF]/.test(text)
       ? 'gu-IN'
@@ -707,8 +701,26 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
             ? 'hi-IN'
             : 'en-IN';
 
-    const sarvamKey = process.env.SARVAM_API_KEY;
+    const speakerCheck = resolveSarvamSpeakerForModel({
+      model: sarvamModel,
+      rawSpeaker: extra.sarvamSpeaker as string | undefined,
+      envSpeaker: sarvamModel === 'bulbul:v3' ? process.env.SARVAM_SPEAKER : undefined,
+      targetLanguageCode: language,
+      strict: false,
+      enforceLanguageCompatibility: sarvamModel === 'bulbul:v4-flash',
+    });
+    let speaker = speakerCheck.speaker;
+    if (sarvamModel === 'bulbul:v4-flash' && speakerCheck.error) {
+      this.logger.warn(
+        `Sarvam V4 speaker "${speaker}" incompatible with ${language} on callId=${session.callId}; using Sarvam ${DEFAULT_SARVAM_MODEL} (${DEFAULT_SARVAM_V3_SPEAKER})`,
+      );
+      sarvamModel = DEFAULT_SARVAM_MODEL;
+      speaker = DEFAULT_SARVAM_V3_SPEAKER;
+    }
+
+    const sarvamKey = (process.env.SARVAM_API_KEY || process.env.SARVAM_STT_API_KEY || '').trim();
     if (!sarvamKey) {
+      this.logger.warn(`Sarvam TTS skipped on callId=${session.callId}: SARVAM_API_KEY missing`);
       return {
         ttsMs: 0,
         playbackDurationMs: 0,
@@ -722,24 +734,20 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
       };
     }
 
-    const requestBody = buildSarvamTtsRequestBody({
-      model: sarvamModel,
-      speaker,
-      languageCode: language,
-      text,
-      pace,
-      sampleRate: 8000,
-      outputAudioCodec: 'mulaw',
-      maxChars: 500,
-    });
-
-    const ttsStart = performance.now();
-    let retryCount = 0;
-    let fallbackReason: string | undefined;
-    let audioBuffer: Buffer | null = null;
-
-    for (let attempt = 0; attempt < 2; attempt++) {
-      retryCount = attempt;
+    const requestSarvamTts = async (
+      reqModel: SarvamTtsModel,
+      reqSpeaker: string,
+    ): Promise<{ buffer: Buffer | null; reason?: string; status?: number }> => {
+      const body = buildSarvamTtsRequestBody({
+        model: reqModel,
+        speaker: reqSpeaker,
+        languageCode: language,
+        text,
+        pace,
+        sampleRate: 8000,
+        outputAudioCodec: 'mulaw',
+        maxChars: 500,
+      });
       try {
         const res = await fetch('https://api.sarvam.ai/text-to-speech', {
           method: 'POST',
@@ -748,26 +756,65 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
             'Content-Type': 'application/json',
           },
           signal: AbortSignal.timeout(4500),
-          body: JSON.stringify(requestBody),
+          body: JSON.stringify(body),
         });
         if (res.ok) {
           const data = (await res.json()) as { audios?: string[] };
           if (data.audios?.[0]) {
-            audioBuffer = Buffer.from(data.audios[0], 'base64');
-            break;
+            return { buffer: Buffer.from(data.audios[0], 'base64') };
           }
-          fallbackReason = 'sarvam_empty_audio';
-        } else {
-          fallbackReason = `sarvam_http_${res.status}`;
-          if (res.status >= 400 && res.status < 500 && res.status !== 429) break;
+          return { buffer: null, reason: 'sarvam_empty_audio', status: res.status };
         }
+        return { buffer: null, reason: `sarvam_http_${res.status}`, status: res.status };
       } catch (err) {
-        fallbackReason = (err as Error).name === 'TimeoutError' ? 'sarvam_timeout' : 'sarvam_network_error';
+        return {
+          buffer: null,
+          reason: (err as Error).name === 'TimeoutError' ? 'sarvam_timeout' : 'sarvam_network_error',
+        };
+      }
+    };
+
+    const ttsStart = performance.now();
+    let retryCount = 0;
+    let fallbackReason: string | undefined;
+    let audioBuffer: Buffer | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      retryCount = attempt;
+      const attemptRes = await requestSarvamTts(sarvamModel, speaker);
+      if (attemptRes.buffer) {
+        audioBuffer = attemptRes.buffer;
+        break;
+      }
+      fallbackReason = attemptRes.reason;
+      if (attemptRes.status && attemptRes.status >= 400 && attemptRes.status < 500 && attemptRes.status !== 429) {
+        break;
+      }
+    }
+
+    if (!audioBuffer && sarvamModel === 'bulbul:v4-flash' && !session.closed) {
+      this.logger.warn(
+        `Sarvam V4 TTS failed on callId=${session.callId} (${fallbackReason || 'unknown'}); falling back to ${DEFAULT_SARVAM_MODEL} (${DEFAULT_SARVAM_V3_SPEAKER})`,
+      );
+      sarvamModel = DEFAULT_SARVAM_MODEL;
+      speaker = DEFAULT_SARVAM_V3_SPEAKER;
+      retryCount += 1;
+      const v3Fallback = await requestSarvamTts(sarvamModel, speaker);
+      if (v3Fallback.buffer) {
+        audioBuffer = v3Fallback.buffer;
+        fallbackReason = undefined;
+      } else {
+        fallbackReason = v3Fallback.reason || fallbackReason;
       }
     }
 
     const ttsMs = Math.round((performance.now() - ttsStart) * 100) / 100;
     if (!audioBuffer || session.closed) {
+      if (!session.closed) {
+        this.logger.warn(
+          `Sarvam TTS produced no audio on callId=${session.callId} model=${sarvamModel} speaker=${speaker} lang=${language} reason=${fallbackReason || 'sarvam_failed'}`,
+        );
+      }
       return {
         ttsMs,
         playbackDurationMs: 0,

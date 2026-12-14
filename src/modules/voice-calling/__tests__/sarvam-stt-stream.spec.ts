@@ -1677,5 +1677,65 @@ describe('Phase 16 - Sarvam Saaras V4 STT & Twilio Media Streams Suite (Mocked /
       expect(harness.twilioProvider.verifyWebSocketSignature({ 'x-twilio-signature': wssSig }, wssUrl)).toBe(true);
       expect(harness.twilioProvider.verifyWebSocketSignature({ 'x-twilio-signature': 'bad' }, wssUrl)).toBe(false);
     });
+
+    it('drops silent/echo frames during AI playback until Twilio mark tail clears, ignores punctuation-only finals, and tunes VAD defaults', async () => {
+      const prevProvider = process.env.VOICE_STT_PROVIDER;
+      const prevEnabled = process.env.SARVAM_STT_ENABLED;
+      const prevSttKey = process.env.SARVAM_STT_API_KEY;
+      const prevSarvamKey = process.env.SARVAM_API_KEY;
+      process.env.VOICE_STT_PROVIDER = 'sarvam_saaras';
+      process.env.SARVAM_STT_ENABLED = 'true';
+      process.env.SARVAM_STT_API_KEY = 'sarvam-stt-test-secret';
+      process.env.SARVAM_API_KEY = 'sarvam-tts-test-secret';
+      try {
+        const harness = createBridgeHarness();
+        const { call, sarvamEntry, twilioWs } = await openStartedStream(harness, {
+          callSid: 'CA-ECHO-GUARD-1',
+          streamSid: 'MZ-ECHO-GUARD-1',
+        });
+
+        // Tuned VAD defaults reduce false noise triggers
+        expect(sarvamEntry.url).toContain('silence_duration_ms=750');
+        expect(sarvamEntry.url).toContain('min_speech_duration_ms=300');
+        expect(sarvamEntry.url).toContain('threshold=0.65');
+
+        // Stream start marks call in_progress
+        const startedCall = await harness.callRepo.findOne({ where: { id: call.id } });
+        expect(startedCall.status).toBe('in_progress');
+
+        // Pure mu-law silence (0xff) is dropped
+        const silentFrame = Buffer.alloc(160, 0xff).toString('base64');
+        twilioWs.emitJson({ event: 'media', sequenceNumber: '1', media: { track: 'inbound', payload: silentFrame } });
+        expect(sarvamEntry.ws.parsedSent().filter((m) => m.event === 'audio_input').length).toBe(0);
+
+        // Low-energy echo (0xd6 -> ~0.032 RMS < 0.065 barge-in threshold) while greeting mark is pending is suppressed
+        const lowEchoFrame = Buffer.alloc(160, 0xd6).toString('base64');
+        twilioWs.emitJson({ event: 'media', sequenceNumber: '2', media: { track: 'inbound', payload: lowEchoFrame } });
+        expect(sarvamEntry.ws.parsedSent().filter((m) => m.event === 'audio_input').length).toBe(0);
+
+        // Complete Twilio mark and wait past 450ms echo tail guard -> normal speech (0xd6 >= 0.015 RMS) is forwarded
+        const markMsg = twilioWs.parsedSent().find((m) => m.event === 'mark');
+        twilioWs.emitJson({ event: 'mark', mark: { name: markMsg?.mark?.name || '' } });
+        await new Promise((r) => setTimeout(r, 470));
+        twilioWs.emitJson({ event: 'media', sequenceNumber: '3', media: { track: 'inbound', payload: lowEchoFrame } });
+        expect(sarvamEntry.ws.parsedSent().filter((m) => m.event === 'audio_input').length).toBe(1);
+
+        // Punctuation-only final transcript never triggers AI response
+        const turnsBefore = (await harness.transcriptRepo.find({ where: { callId: call.id } })).length;
+        sarvamEntry.ws.emitJson({ event: 'transcript.final', transcript: '...', language_code: 'en-IN', utterance_idx: 99 });
+        await flushTurns();
+        const turnsAfter = (await harness.transcriptRepo.find({ where: { callId: call.id } })).length;
+        expect(turnsAfter).toBe(turnsBefore);
+      } finally {
+        if (prevProvider === undefined) delete process.env.VOICE_STT_PROVIDER;
+        else process.env.VOICE_STT_PROVIDER = prevProvider;
+        if (prevEnabled === undefined) delete process.env.SARVAM_STT_ENABLED;
+        else process.env.SARVAM_STT_ENABLED = prevEnabled;
+        if (prevSttKey === undefined) delete process.env.SARVAM_STT_API_KEY;
+        else process.env.SARVAM_STT_API_KEY = prevSttKey;
+        if (prevSarvamKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevSarvamKey;
+      }
+    });
   });
 });

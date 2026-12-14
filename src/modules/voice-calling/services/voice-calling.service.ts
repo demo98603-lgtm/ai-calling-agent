@@ -267,6 +267,19 @@ export class VoiceCallingService {
     return this.callRepo.findOne({ where: { providerCallId } });
   }
 
+  async markCallInProgress(callId: string): Promise<void> {
+    if (!callId) return;
+    const call = await this.callRepo.findOne({ where: { id: callId } });
+    if (!call) return;
+    if (['queued', 'initiated', 'ringing', 'answered'].includes(call.status)) {
+      call.status = 'in_progress';
+      if (!call.answeredAt) {
+        call.answeredAt = new Date();
+      }
+      await this.callRepo.save(call);
+    }
+  }
+
   async handleInboundCall(payload: {
     provider: VoiceProvider;
     providerCallId: string;

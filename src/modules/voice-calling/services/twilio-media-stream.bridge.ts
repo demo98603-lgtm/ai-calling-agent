@@ -22,6 +22,21 @@ import {
 import { VoiceCallingService } from './voice-calling.service';
 
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
+export const SPEECH_RMS_THRESHOLD = 0.015;
+export const BARGE_IN_RMS_THRESHOLD = 0.065;
+export const SILENCE_HANGOVER_MS = 900;
+export const ECHO_TAIL_GUARD_MS = 450;
+
+export function computePcm16Rms(pcm16: Buffer): number {
+  const sampleCount = Math.floor(pcm16.length / 2);
+  if (sampleCount <= 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = pcm16.readInt16LE(i * 2) / 32768;
+    sumSq += sample * sample;
+  }
+  return Math.sqrt(sumSq / sampleCount);
+}
 
 export interface TwilioStreamWebSocketLike {
   readyState: number;
@@ -48,6 +63,9 @@ interface MediaStreamSession {
   turnCount: number;
   bargeInCount: number;
   activePlayback: ActivePlaybackState | null;
+  pendingMarkName: string | null;
+  playbackTailUntilMono: number;
+  speechGateOpenUntilMono: number;
   turnChain: Promise<void>;
   lastFinalizedKey: string;
   lastFinalizedAtMs: number;
@@ -306,6 +324,9 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
               turnCount: 0,
               bargeInCount: 0,
               activePlayback: null,
+              pendingMarkName: null,
+              playbackTailUntilMono: 0,
+              speechGateOpenUntilMono: 0,
               turnChain: Promise.resolve(),
               lastFinalizedKey: '',
               lastFinalizedAtMs: 0,
@@ -345,7 +366,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
                   this.triggerBargeIn(newSession);
                 },
                 onPartialTranscript: (partial) => {
-                  if (partial.text.trim() && newSession.activePlayback) {
+                  if (partial.text.trim().length >= 2 && newSession.activePlayback) {
                     this.triggerBargeIn(newSession);
                   }
                 },
@@ -396,6 +417,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
               return;
             }
             newSession.sttSession = sttSession;
+            await this.voiceService.markCallInProgress?.(call.id).catch(() => undefined);
 
             if (!greetingSent) {
               greetingSent = true;
@@ -465,7 +487,30 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
         session.lastAudioConvertDurationMs = Math.round((convertDone - convertStart) * 1000) / 1000;
         session.lastAudioActivityMono = convertDone;
 
-        session.sttSession?.sendAudioChunk(pcm16k);
+        const rms = computePcm16Rms(pcm16k);
+        const inPlaybackOrEchoTail = Boolean(
+          session.activePlayback ||
+            session.pendingMarkName ||
+            (session.playbackTailUntilMono > 0 && convertDone < session.playbackTailUntilMono),
+        );
+        const activeThreshold = inPlaybackOrEchoTail ? BARGE_IN_RMS_THRESHOLD : SPEECH_RMS_THRESHOLD;
+
+        if (rms >= activeThreshold) {
+          session.speechGateOpenUntilMono = convertDone + SILENCE_HANGOVER_MS;
+          session.sttSession?.sendAudioChunk(pcm16k);
+        } else if (!inPlaybackOrEchoTail && convertDone < session.speechGateOpenUntilMono) {
+          session.sttSession?.sendAudioChunk(pcm16k);
+        }
+        return;
+      }
+
+      if (event === 'mark' && session && !session.closed) {
+        const markObj = (msg.mark || {}) as Record<string, any>;
+        const markName = String(markObj.name || '').trim();
+        if (!markName || !session.pendingMarkName || markName === session.pendingMarkName) {
+          session.pendingMarkName = null;
+          session.playbackTailUntilMono = performance.now() + ECHO_TAIL_GUARD_MS;
+        }
         return;
       }
 
@@ -494,6 +539,8 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     if (session.closed || !session.activePlayback) return;
     session.activePlayback.cancelled = true;
     session.activePlayback = null;
+    session.pendingMarkName = null;
+    session.playbackTailUntilMono = 0;
     session.bargeInCount += 1;
     if (session.ws.readyState === 1) {
       session.ws.send(
@@ -534,6 +581,10 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     ev: SarvamFinalTranscriptEvent,
   ): Promise<void> {
     if (session.closed) return;
+    const cleaned = ev.text.trim();
+    if (!cleaned || !/[\p{L}\p{N}]/u.test(cleaned)) {
+      return;
+    }
     const deliveryMono = performance.now();
     const transcriptDeliveryMs = session.lastAudioActivityMono
       ? Math.max(0, Math.round((deliveryMono - session.lastAudioActivityMono) * 100) / 100)
@@ -761,6 +812,8 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     }
 
     if (!playbackState.cancelled && !session.closed && session.ws.readyState === 1) {
+      session.pendingMarkName = turnId;
+      session.playbackTailUntilMono = performance.now() + Math.min(15_000, frames.length * 20) + ECHO_TAIL_GUARD_MS;
       session.ws.send(
         JSON.stringify({
           event: 'mark',

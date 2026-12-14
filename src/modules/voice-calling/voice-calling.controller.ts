@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Headers, Param, Post, Put, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
+import { Optional, Body, Controller, Get, Headers, Param, Post, Put, Query, Req, Res, UnauthorizedException } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import * as crypto from 'crypto';
 import { performance } from 'perf_hooks';
@@ -6,6 +6,9 @@ import { ApiTags } from '@nestjs/swagger';
 import { Public, RequireRole } from '../auth/decorators/auth.decorators';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { VoiceCallingService } from './services/voice-calling.service';
+import { SarvamSttService } from './services/sarvam-stt.service';
+import { TWILIO_MEDIA_STREAM_PATH } from './services/twilio-media-stream.bridge';
+import { TwilioVoiceProvider } from './providers/twilio.provider';
 import type { VoiceProvider } from './entities/voice-call.entity';
 import { VoiceAgentSettings } from './entities/voice-agent-settings.entity';
 import { VoiceCampaign } from './entities/voice-campaign.entity';
@@ -67,6 +70,7 @@ export class VoiceCallingController {
   constructor(
     private readonly voiceService: VoiceCallingService,
     private readonly geminiService: GeminiService,
+    @Optional() private readonly sarvamSttService?: SarvamSttService,
   ) {}
 
   private async synthesizeSarvamTts(opts: {
@@ -163,6 +167,26 @@ export class VoiceCallingController {
     const twilio = await this.voiceService.getProvider('twilio').healthCheck();
     const geminiOk = Boolean(process.env.GEMINI_API_KEY);
     const sarvamOk = Boolean(process.env.SARVAM_API_KEY);
+    if (this.sarvamSttService?.hydrateUsageStateFromDb) {
+      await this.sarvamSttService.hydrateUsageStateFromDb().catch(() => undefined);
+    }
+    const sttStatus = this.sarvamSttService
+      ? this.sarvamSttService.getStatusSnapshot()
+      : {
+          sttProvider: (process.env.VOICE_STT_PROVIDER === 'sarvam_saaras' ? 'sarvam_saaras' : 'twilio_gather') as
+            | 'twilio_gather'
+            | 'sarvam_saaras',
+          sarvamSttEnabled: process.env.SARVAM_STT_ENABLED === 'true',
+          sarvamSttConfigured: Boolean(process.env.SARVAM_STT_API_KEY),
+          activeForCalls: false,
+          model: 'saaras:v4',
+          estimatedAudioMinutesUsed: 0,
+          maxAudioMinutes: 30,
+          limitReached: false,
+          blockedReason: 'legacy_twilio_gather_selected',
+          usageDisclaimer:
+            'Application-side estimate only; does not query or guarantee remaining balance in Sarvam trial/account credits.',
+        };
     return {
       status: 'ok',
       providers: [
@@ -170,6 +194,7 @@ export class VoiceCallingController {
         { ok: sarvamOk, provider: 'sarvam', details: sarvamOk ? 'Connected' : 'Disconnected' },
         { ...twilio, details: twilio.ok ? 'Connected' : 'Disconnected' },
       ],
+      stt: sttStatus,
     };
   }
 
@@ -548,6 +573,52 @@ export class VoiceCallingController {
     return this.voiceService.deleteCampaign(id);
   }
 
+  private resolveTrustedTwilioWebhookUrls(req: Request | undefined, providerName: string): string[] {
+    const publicBase = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+    if (!publicBase) {
+      return [];
+    }
+
+    let pub: URL;
+    try {
+      pub = new URL(publicBase);
+    } catch {
+      return [];
+    }
+    if (pub.protocol !== 'https:' && pub.protocol !== 'http:') {
+      return [];
+    }
+
+    const rawTarget = req?.originalUrl || req?.url;
+    let pathWithQuery = `/api/voice/webhooks/${encodeURIComponent(providerName)}`;
+    if (typeof rawTarget === 'string' && rawTarget.trim()) {
+      try {
+        const parsed = new URL(rawTarget.trim(), 'http://local.invalid');
+        pathWithQuery = `${parsed.pathname}${parsed.search}`;
+      } catch {
+        // retain canonical route path fallback
+      }
+    } else if (req?.query && typeof req.query === 'object' && Object.keys(req.query).length > 0) {
+      const sp = new URLSearchParams();
+      for (const [k, v] of Object.entries(req.query)) {
+        if (Array.isArray(v)) {
+          for (const item of v) sp.append(k, String(item));
+        } else if (v !== undefined && v !== null) {
+          sp.append(k, String(v));
+        }
+      }
+      const qs = sp.toString();
+      if (qs) pathWithQuery += `?${qs}`;
+    }
+
+    const urls = new Set<string>([`${pub.origin}${pathWithQuery}`]);
+    const pubPath = pub.pathname.replace(/\/+$/, '');
+    if (pubPath && pubPath !== '/' && !pathWithQuery.startsWith(`${pubPath}/`)) {
+      urls.add(`${pub.origin}${pubPath}${pathWithQuery}`);
+    }
+    return Array.from(urls);
+  }
+
   @Public()
   @Post('webhooks/:provider')
   async handleProviderWebhook(
@@ -557,9 +628,20 @@ export class VoiceCallingController {
     @Req() req: Request,
     @Res() res: Response,
   ) {
-    const rawBody = JSON.stringify(body);
+    const rawBodyBuf = (req as (Request & { rawBody?: Buffer }) | undefined)?.rawBody;
+    const rawBody = Buffer.isBuffer(rawBodyBuf) ? rawBodyBuf.toString('utf8') : JSON.stringify(body);
     const provider = this.voiceService.getProvider(providerName);
-    if (!provider.verifyWebhookSignature(headers, rawBody)) {
+    const trustedUrls =
+      providerName === 'twilio' ? this.resolveTrustedTwilioWebhookUrls(req, providerName) : undefined;
+    if (
+      !provider.verifyWebhookSignature(headers, rawBody, {
+        url: trustedUrls,
+        method: req?.method || 'POST',
+        params: body,
+        rawBodyBuffer: rawBodyBuf,
+        contentType: String(headers['content-type'] || headers['Content-Type'] || ''),
+      })
+    ) {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
@@ -650,6 +732,61 @@ export class VoiceCallingController {
 
       const existingCall =
         !speech && callSid ? await this.voiceService.findCallByProviderCallId?.(callSid).catch(() => null) : null;
+      const isSttFallback = String(req?.query?.sttFallback || '') === '1';
+
+      if (
+        isSttFallback &&
+        !speech &&
+        existingCall &&
+        ['completed', 'missed', 'failed', 'transferred', 'no_answer', 'busy'].includes(existingCall.status)
+      ) {
+        return res.status(200).type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>');
+      }
+
+      const publicBaseClean = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+      const sttGate =
+        !speech && callSid && !isSttFallback && this.sarvamSttService
+          ? this.sarvamSttService.canOpenSessionAsync
+            ? await this.sarvamSttService.canOpenSessionAsync()
+            : this.sarvamSttService.canOpenSession()
+          : undefined;
+      if (!speech && callSid && !isSttFallback && sttGate?.allowed && publicBaseClean) {
+        const fromPhone = String(body.From || body.To || 'unknown');
+        const streamCall =
+          existingCall ||
+          (await this.voiceService.handleInboundCall({
+            provider: 'twilio',
+            providerCallId: callSid,
+            fromPhone,
+          }));
+        const wsBase = publicBaseClean.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+        const streamUrl = `${wsBase}${TWILIO_MEDIA_STREAM_PATH}`;
+        const connectActionUrl = `${publicBaseClean}/api/voice/webhooks/twilio?sttFallback=1`;
+        const twilioProv = provider as Partial<TwilioVoiceProvider>;
+        const streamToken =
+          typeof twilioProv.createStreamToken === 'function'
+            ? twilioProv.createStreamToken(streamCall.id, callSid)
+            : '';
+        const xmlAttr = (val: string) =>
+          String(val)
+            .replace(/&/g, '&amp;')
+            .replace(/"/g, '&quot;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;');
+
+        const streamTwiml = `<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect action="${xmlAttr(connectActionUrl)}" method="POST">
+    <Stream url="${xmlAttr(streamUrl)}">
+      <Parameter name="callId" value="${xmlAttr(streamCall.id)}" />
+      <Parameter name="streamToken" value="${xmlAttr(streamToken)}" />
+      <Parameter name="from" value="${xmlAttr(fromPhone)}" />
+    </Stream>
+  </Connect>
+</Response>`;
+        return res.status(200).type('text/xml').send(streamTwiml);
+      }
+
       const initialCallLang = existingCall?.language || (extra.defaultLanguage as string | undefined);
       if (!speech) {
         if (initialCallLang === 'gu' || initialCallLang === 'gu-en') {
@@ -672,6 +809,11 @@ export class VoiceCallingController {
         });
         const result = await this.voiceService.processCustomerUtterance(call.id, speech, speechConfidence, {
           deferCrmSync: true,
+          sttMeta: {
+            sttProvider: 'twilio_gather',
+            sttModel: 'twilio_gather',
+            processingLatencyMs: 0,
+          },
         });
         replyText = result.turn.replyText;
         turnNumber = result.turnNumber || 1;
@@ -688,8 +830,8 @@ export class VoiceCallingController {
           'Hi, I am Priya, an AI Business Development Executive calling on behalf of Jarvis Technolabs. Is this the right time to talk?';
       }
 
-      const actionUrl = `${process.env.PUBLIC_BASE_URL || ''}/api/voice/webhooks/twilio`;
-      const baseUrl = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+      const baseUrl = (process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
+      const actionUrl = `${baseUrl}/api/voice/webhooks/twilio`;
       const sarvamKey = process.env.SARVAM_API_KEY;
       const silenceLang: SupportedSarvamLanguageCode =
         gatherLang === 'gu-IN' ? 'gu-IN' : gatherLang === 'hi-IN' ? 'hi-IN' : 'en-IN';

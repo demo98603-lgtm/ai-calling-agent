@@ -22,6 +22,19 @@ interface ProviderHealth {
   details?: string;
 }
 
+interface SttHealthStatus {
+  sttProvider: 'twilio_gather' | 'sarvam_saaras';
+  sarvamSttEnabled: boolean;
+  sarvamSttConfigured: boolean;
+  activeForCalls: boolean;
+  model: string;
+  estimatedAudioMinutesUsed: number;
+  maxAudioMinutes: number;
+  limitReached: boolean;
+  blockedReason: string | null;
+  usageDisclaimer?: string;
+}
+
 interface OverviewData {
   totalCalls: number;
   totalChangePct: number | null;
@@ -100,6 +113,7 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
   const [customEnd, setCustomEnd] = useState('');
   const [data, setData] = useState<OverviewData | null>(null);
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const [sttStatus, setSttStatus] = useState<SttHealthStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [lastUpdated, setLastUpdated] = useState<string>('');
@@ -125,6 +139,7 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
       if (healthRes.ok) {
         const h = await healthRes.json();
         setProviders(h.providers || []);
+        if (h.stt) setSttStatus(h.stt);
       }
       setLastUpdated(new Date().toLocaleTimeString());
     } catch (e) {
@@ -211,6 +226,32 @@ export const VoiceOverviewTab: React.FC<Props> = ({ onOpenCallDetails, onNavigat
               {p.provider.toUpperCase()}: {p.ok ? 'Connected' : 'Disconnected'}
             </span>
           ))}
+          {sttStatus && (
+            <span
+              title={sttStatus.usageDisclaimer || ''}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '4px 10px',
+                borderRadius: 999,
+                fontSize: 12,
+                fontWeight: 600,
+                background: sttStatus.limitReached ? '#fef2f2' : sttStatus.activeForCalls ? '#ecfdf5' : '#f8fafc',
+                color: sttStatus.limitReached ? '#b91c1c' : sttStatus.activeForCalls ? '#047857' : '#475569',
+                border: `1px solid ${sttStatus.limitReached ? '#fecaca' : sttStatus.activeForCalls ? '#a7f3d0' : '#cbd5e1'}`,
+              }}
+            >
+              STT:{' '}
+              {sttStatus.limitReached
+                ? `Limit Reached (${sttStatus.estimatedAudioMinutesUsed.toFixed(1)}/${sttStatus.maxAudioMinutes}m est.)`
+                : sttStatus.activeForCalls
+                  ? `Sarvam ${sttStatus.model} (${sttStatus.estimatedAudioMinutesUsed.toFixed(1)}/${sttStatus.maxAudioMinutes}m est.)`
+                  : sttStatus.sttProvider === 'sarvam_saaras'
+                    ? `Sarvam Blocked (${sttStatus.blockedReason || 'disabled'})`
+                    : 'Twilio Gather (Legacy)'}
+            </span>
+          )}
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>

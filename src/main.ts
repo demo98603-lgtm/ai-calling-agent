@@ -44,6 +44,7 @@ import { AuditService } from './modules/audit/audit.service';
 import { Request, Response, NextFunction } from 'express';
 import { RedisIoAdapter } from './modules/events/redis-io.adapter';
 import { prestartBuiltinDatabase } from './modules/docker/docker.service';
+import { TwilioMediaStreamBridge } from './modules/voice-calling/services/twilio-media-stream.bridge';
 
 // The created app, exposed at module scope so the fatal handler below can run a best-effort teardown
 // (engine sessions, Redis/pg) when bootstrap fails AFTER NestFactory.create succeeded — notably a
@@ -312,6 +313,12 @@ async function bootstrap() {
     app.getHttpServer() as HttpTimeoutSink,
     app.get(ConfigService).get<HttpTimeoutConfig>('http')!,
   );
+  try {
+    const mediaStreamBridge = app.get(TwilioMediaStreamBridge, { strict: false });
+    mediaStreamBridge?.attachToHttpServer(app.getHttpServer());
+  } catch (err) {
+    bootstrapLogger.warn(`Twilio Media Stream WebSocket mount skipped: ${(err as Error).message}`);
+  }
   bootstrapLogger.log(
     `HTTP server timeouts applied: requestTimeout=${appliedHttpTimeouts.requestTimeoutMs}ms ` +
       `headersTimeout=${appliedHttpTimeouts.headersTimeoutMs}ms keepAliveTimeout=${appliedHttpTimeouts.keepAliveTimeoutMs}ms`,

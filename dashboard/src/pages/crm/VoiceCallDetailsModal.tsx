@@ -36,6 +36,10 @@ export interface CallDetailsPayload {
       sttAudit?: Array<{
         rawSttText?: string;
         normalizedText?: string;
+        sttProvider?: string;
+        sttModel?: string;
+        providerRequestId?: string | null;
+        processingLatencyMs?: number | null;
         confidence?: number | null;
         confidenceAvailable?: boolean;
         needsClarification?: boolean;
@@ -486,6 +490,28 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
                 )}
               </div>
             </div>
+            {Array.isArray(call.intelligenceData?.sttAudit) && call.intelligenceData.sttAudit.length > 0 && (
+              <div style={{ marginTop: 8, fontSize: 11, color: '#475569', display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+                <span>
+                  <strong>Latest STT Engine:</strong>{' '}
+                  {call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].sttProvider || 'twilio_gather'}{' '}
+                  ({call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].sttModel || 'default'})
+                </span>
+                {typeof call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].processingLatencyMs ===
+                  'number' && (
+                  <span>
+                    <strong>STT Latency:</strong>{' '}
+                    {call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].processingLatencyMs} ms
+                  </span>
+                )}
+                {call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].providerRequestId && (
+                  <span>
+                    <strong>Request ID:</strong>{' '}
+                    {call.intelligenceData.sttAudit[call.intelligenceData.sttAudit.length - 1].providerRequestId}
+                  </span>
+                )}
+              </div>
+            )}
             {Array.isArray(call.intelligenceData?.sttAudit) &&
               call.intelligenceData.sttAudit.some((entry) => entry.needsClarification) && (
                 <div

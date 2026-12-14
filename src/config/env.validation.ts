@@ -859,6 +859,23 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     errors.push(webVersionError);
   }
 
+  const voiceSttProvider = rawEnum('VOICE_STT_PROVIDER');
+  if (voiceSttProvider !== undefined && !['twilio_gather', 'sarvam_saaras'].includes(voiceSttProvider)) {
+    errors.push(
+      `VOICE_STT_PROVIDER must be "twilio_gather" or "sarvam_saaras" (got ${JSON.stringify(voiceSttProvider)})`,
+    );
+  }
+  const rawSarvamSttEnabled = config.SARVAM_STT_ENABLED;
+  if (rawSarvamSttEnabled !== undefined && rawSarvamSttEnabled !== '' && rawSarvamSttEnabled !== 'true' && rawSarvamSttEnabled !== 'false') {
+    errors.push(`SARVAM_STT_ENABLED must be "true" or "false" (got ${JSON.stringify(rawSarvamSttEnabled)})`);
+  }
+  const sarvamSttMaxMin = str('SARVAM_STT_MAX_AUDIO_MINUTES');
+  if (sarvamSttMaxMin !== undefined && (!Number.isFinite(Number(sarvamSttMaxMin)) || Number(sarvamSttMaxMin) < 0)) {
+    errors.push(
+      `SARVAM_STT_MAX_AUDIO_MINUTES must be a non-negative number (got ${JSON.stringify(sarvamSttMaxMin)})`,
+    );
+  }
+
   if (errors.length > 0) {
     throw new Error(`Invalid environment configuration:\n  - ${errors.join('\n  - ')}`);
   }

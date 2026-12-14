@@ -56,6 +56,13 @@ export interface VoiceLatencySample {
   turnNumber: number;
   sttDurationMs: number;
   sttSource?: string;
+  sttProvider?: string;
+  sttModel?: string;
+  audioReceptionMs?: number;
+  audioConversionMs?: number;
+  transcriptDeliveryMs?: number;
+  twilioPlaybackMs?: number;
+  bargeInCleared?: boolean;
   geminiFirstTokenMs: number | null;
   geminiDurationMs: number;
   ttsFirstAudioMs: number | null;
@@ -74,12 +81,39 @@ export interface VoiceLatencySample {
   recordedAt: string;
 }
 
+export interface VoiceSttTurnMeta {
+  sttProvider?: string;
+  sttModel?: string;
+  providerRequestId?: string;
+  detectedLanguageCode?: string;
+  languageConfidence?: number | null;
+  processingLatencyMs?: number | null;
+  partialTranscripts?: string[];
+  audioReceptionMs?: number | null;
+  audioConversionMs?: number | null;
+}
+
 @Injectable()
 export class VoiceCallingService {
   private readonly logger = createLogger('VoiceCallingService');
   private readonly callLocks = new Map<string, Promise<unknown>>();
   private readonly pendingCrmSyncs = new Map<string, Promise<void>>();
   private readonly latencySamples: VoiceLatencySample[] = [];
+  private readonly streamTerminationHooks: Array<(callId: string) => void> = [];
+
+  registerStreamTerminationHook(fn: (callId: string) => void): void {
+    this.streamTerminationHooks.push(fn);
+  }
+
+  private notifyStreamTermination(callId: string): void {
+    for (const fn of this.streamTerminationHooks) {
+      try {
+        fn(callId);
+      } catch {
+        // non-blocking cleanup hook
+      }
+    }
+  }
 
   recordLatencyMetric(sample: VoiceLatencySample): void {
     this.latencySamples.push(sample);
@@ -223,6 +257,11 @@ export class VoiceCallingService {
     return matches[0] || null;
   }
 
+  async findCallById(callId: string): Promise<VoiceCall | null> {
+    if (!callId) return null;
+    return this.callRepo.findOne({ where: { id: callId } });
+  }
+
   async findCallByProviderCallId(providerCallId: string): Promise<VoiceCall | null> {
     if (!providerCallId) return null;
     return this.callRepo.findOne({ where: { providerCallId } });
@@ -326,7 +365,8 @@ export class VoiceCallingService {
     const provider = this.getProvider(settings.provider);
     if (provider.isConfigured()) {
       try {
-        const webhookUrl = `${process.env.PUBLIC_BASE_URL || 'http://localhost:3000'}/api/voice/webhooks/${settings.provider}`;
+        const publicBase = (process.env.PUBLIC_BASE_URL || 'http://localhost:3000').trim().replace(/\/+$/, '');
+        const webhookUrl = `${publicBase}/api/voice/webhooks/${settings.provider}`;
         const res = await provider.initiateOutboundCall({
           callId: saved.id,
           toPhoneE164: phoneE164,
@@ -370,7 +410,7 @@ export class VoiceCallingService {
     callId: string,
     utterance: string,
     confidence: number | null = null,
-    options?: { deferCrmSync?: boolean },
+    options?: { deferCrmSync?: boolean; sttMeta?: VoiceSttTurnMeta },
   ) {
     return this.withCallLock(callId, async () => {
       await this.flushPendingCrmSync(callId);
@@ -441,16 +481,37 @@ export class VoiceCallingService {
       );
 
       const validConfidence = typeof confidence === 'number' && Number.isFinite(confidence) ? confidence : null;
+      const sttMeta = options?.sttMeta;
       const prevIntel = (call.intelligenceData || {}) as Record<string, any>;
       const prevSttAudit = Array.isArray(prevIntel.sttAudit) ? prevIntel.sttAudit : [];
       const sttAuditEntry = {
         rawSttText: turn.rawTranscript ?? utterance,
         normalizedText: turn.normalizedTranscript ?? utterance,
+        sttProvider: sttMeta?.sttProvider || 'twilio_gather',
+        sttModel: sttMeta?.sttModel || 'twilio_gather',
+        providerRequestId: sttMeta?.providerRequestId || null,
+        detectedLanguage: sttMeta?.detectedLanguageCode || turn.detectedLanguage,
+        languageConfidence:
+          typeof sttMeta?.languageConfidence === 'number' && Number.isFinite(sttMeta.languageConfidence)
+            ? sttMeta.languageConfidence
+            : null,
+        processingLatencyMs:
+          typeof sttMeta?.processingLatencyMs === 'number' && Number.isFinite(sttMeta.processingLatencyMs)
+            ? sttMeta.processingLatencyMs
+            : null,
+        audioReceptionMs:
+          typeof sttMeta?.audioReceptionMs === 'number' && Number.isFinite(sttMeta.audioReceptionMs)
+            ? sttMeta.audioReceptionMs
+            : null,
+        audioConversionMs:
+          typeof sttMeta?.audioConversionMs === 'number' && Number.isFinite(sttMeta.audioConversionMs)
+            ? sttMeta.audioConversionMs
+            : null,
+        partialTranscripts: Array.isArray(sttMeta?.partialTranscripts) ? sttMeta.partialTranscripts.slice(-10) : [],
         confidence: validConfidence,
         confidenceAvailable: validConfidence !== null,
         uncertainEntities: Array.isArray(turn.uncertainEntities) ? turn.uncertainEntities : [],
         needsClarification: Boolean(turn.needsClarification),
-        detectedLanguage: turn.detectedLanguage,
         recordedAt: new Date().toISOString(),
       };
       call.intelligenceData = {
@@ -811,6 +872,7 @@ export class VoiceCallingService {
     const transcripts = await this.transcriptRepo.find({ where: { callId }, order: { createdAt: 'ASC' } });
     call.summary = await this.aiEngine.generateCallSummary(call, transcripts);
     await this.callRepo.save(call);
+    this.notifyStreamTermination(callId);
 
     // Sync to CRM safely (never overwrite existing non-empty fields with empty values, deduplicate phone/follow-up)
     const reqs = call.extractedRequirements || {};
@@ -870,6 +932,7 @@ export class VoiceCallingService {
     call.transferredToEmployeeId = targetEmployeeId;
     call.transferReason = reason || 'Transferred to human executive';
     await this.callRepo.save(call);
+    this.notifyStreamTermination(callId);
 
     if (!liveTransferred && call.crmContactId) {
       await this.followUpsService.create({

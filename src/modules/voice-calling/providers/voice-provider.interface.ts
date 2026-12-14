@@ -27,10 +27,22 @@ export interface TransferCallResult {
   message?: string;
 }
 
+export interface WebhookVerificationContext {
+  url?: string | string[];
+  method?: string;
+  params?: Record<string, unknown>;
+  rawBodyBuffer?: Buffer;
+  contentType?: string;
+}
+
 export interface IVoiceProvider {
   readonly name: 'bolna' | 'twilio' | 'plivo';
   isConfigured(): boolean;
-  verifyWebhookSignature(headers: Record<string, string | string[] | undefined>, rawBody: string): boolean;
+  verifyWebhookSignature(
+    headers: Record<string, string | string[] | undefined>,
+    rawBody: string,
+    context?: WebhookVerificationContext,
+  ): boolean;
   initiateOutboundCall(req: InitiateCallRequest): Promise<InitiateCallResult>;
   transferLiveCall(req: TransferCallRequest): Promise<TransferCallResult>;
   hangupCall(providerCallId: string): Promise<boolean>;

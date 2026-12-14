@@ -328,7 +328,7 @@ export function buildSarvamTtsRequestBody(opts: {
   text: string;
   pace: number;
   sampleRate?: 8000 | 16000 | 22050 | 24000;
-  outputAudioCodec?: 'wav' | 'mp3';
+  outputAudioCodec?: 'wav' | 'mp3' | 'mulaw' | 'linear16';
   maxChars?: number;
 }) {
   const maxChars = Math.min(2500, Math.max(1, opts.maxChars ?? 500));

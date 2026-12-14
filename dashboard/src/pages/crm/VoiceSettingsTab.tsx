@@ -46,6 +46,20 @@ interface ProviderHealth {
   details?: string;
 }
 
+interface SttStatusInfo {
+  sttProvider: 'twilio_gather' | 'sarvam_saaras';
+  sarvamSttEnabled: boolean;
+  sarvamSttConfigured: boolean;
+  activeForCalls: boolean;
+  model: string;
+  estimatedAudioMinutesUsed: number;
+  maxAudioMinutes: number;
+  limitReached: boolean;
+  blockedReason: string | null;
+  lastErrorMessage?: string | null;
+  usageDisclaimer?: string;
+}
+
 interface VoiceSettingsTabProps {
   settings: VoiceSettingsData;
   onChange: (next: VoiceSettingsData) => void;
@@ -134,6 +148,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
 }) => {
   const [section, setSection] = useState<SectionKey>('profile');
   const [providers, setProviders] = useState<ProviderHealth[]>([]);
+  const [sttStatus, setSttStatus] = useState<SttStatusInfo | null>(null);
   const [saving, setSaving] = useState(false);
   const [greetLang, setGreetLang] = useState<'gu' | 'hi' | 'en'>('gu');
 
@@ -215,6 +230,7 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (d?.providers) setProviders(d.providers);
+        if (d?.stt) setSttStatus(d.stt);
       })
       .catch(() => undefined);
   }, []);
@@ -884,6 +900,40 @@ export const VoiceSettingsTab: React.FC<VoiceSettingsTabProps> = ({
               {activeModel === 'bulbul:v4-flash' && activeV4Preset && (
                 <div style={{ fontSize: 12, color: '#64748b' }}>
                   Recommended preview language for <strong>{activeV4Preset.id}</strong>: {activeV4Preset.compatLabel}
+                </div>
+              )}
+
+              {sttStatus && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    background: sttStatus.limitReached ? '#fef2f2' : '#f8fafc',
+                    border: `1px solid ${sttStatus.limitReached ? '#fecaca' : '#e2e8f0'}`,
+                    fontSize: 12,
+                    color: sttStatus.limitReached ? '#991b1b' : '#334155',
+                    display: 'grid',
+                    gap: 4,
+                  }}
+                >
+                  <div>
+                    <strong>Speech-to-Text (STT) Engine:</strong>{' '}
+                    {sttStatus.activeForCalls
+                      ? `Sarvam Saaras (${sttStatus.model}) — Active`
+                      : sttStatus.sttProvider === 'sarvam_saaras'
+                        ? `Sarvam Saaras (${sttStatus.model}) — Blocked (${sttStatus.blockedReason || 'unavailable'})`
+                        : 'Twilio Gather (Legacy Default)'}
+                  </div>
+                  <div>
+                    <strong>Estimated Audio Usage:</strong> {sttStatus.estimatedAudioMinutesUsed.toFixed(2)} /{' '}
+                    {sttStatus.maxAudioMinutes} min{sttStatus.limitReached ? ' — LIMIT REACHED' : ''}
+                    {sttStatus.lastErrorMessage ? ` (${sttStatus.lastErrorMessage})` : ''}
+                  </div>
+                  <div style={{ fontSize: 11, color: '#64748b' }}>
+                    {sttStatus.usageDisclaimer ||
+                      'Application-side estimate only; does not query or guarantee remaining Sarvam trial credits.'}
+                  </div>
                 </div>
               )}
             </>

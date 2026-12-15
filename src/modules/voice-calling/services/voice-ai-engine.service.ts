@@ -1154,9 +1154,17 @@ export class VoiceAiEngineService {
         }
       }
     }
-    if (/^\s*\{/.test(stripped) || /"replyText"\s*:/.test(stripped)) {
+    if (/^\s*\{/.test(stripped) || /"replyText"\s*:/.test(stripped) || /"confirmedUpdates"\s*:/.test(stripped)) {
       const extracted = this.extractReplyTextFallback(stripped);
       return { replyText: extracted || '', confirmedUpdates: {}, needsClarification: false };
+    }
+    if (
+      /^(?:here\s+is(?:\s+the)?(?:\s+json(?:\s+requested)?)?|here's\s+the\s+json|sure,?\s+here\s+is|below\s+is\s+the\s+json)\s*:?$/i.test(
+        stripped,
+      ) ||
+      (/\bjson\b/i.test(stripped) && stripped.length < 80 && /^(?:here|sure|okay|certainly|below)\b/i.test(stripped))
+    ) {
+      return { replyText: '', confirmedUpdates: {}, needsClarification: false };
     }
     return { replyText: stripped, confirmedUpdates: {}, needsClarification: false };
   }
@@ -1339,8 +1347,8 @@ export class VoiceAiEngineService {
           })),
           message: rawTranscript,
           temperature: 0.25,
-          maxTokens: 130,
-          timeoutMs: 1800,
+          maxTokens: 220,
+          timeoutMs: 2400,
           thinkingBudget: 0,
           responseMimeType: 'application/json',
         });

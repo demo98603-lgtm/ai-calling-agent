@@ -25,7 +25,7 @@ import { VoiceCallingService } from './voice-calling.service';
 
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
 export const SPEECH_RMS_THRESHOLD = 0.01;
-export const BARGE_IN_RMS_THRESHOLD = 0.045;
+export const BARGE_IN_RMS_THRESHOLD = 0.085;
 export const SILENCE_HANGOVER_MS = 650;
 export const ECHO_TAIL_GUARD_MS = 300;
 
@@ -404,7 +404,8 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
                   this.triggerBargeIn(newSession);
                 },
                 onPartialTranscript: (partial) => {
-                  if (partial.text.trim().length >= 2 && newSession.activePlayback) {
+                  const cleanPartial = partial.text.trim();
+                  if (cleanPartial.length >= 4 && /[\p{L}\p{N}]/u.test(cleanPartial) && newSession.activePlayback) {
                     this.triggerBargeIn(newSession);
                   }
                 },
@@ -774,7 +775,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
             'api-subscription-key': sarvamKey,
             'Content-Type': 'application/json',
           },
-          signal: AbortSignal.timeout(4500),
+          signal: AbortSignal.timeout(6500),
           body: JSON.stringify(body),
         });
         if (res.ok) {
@@ -869,7 +870,8 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
     const playbackStart = performance.now();
     let firstAudioOnsetMs: number | null = null;
 
-    for (const frame of frames) {
+    for (let idx = 0; idx < frames.length; idx++) {
+      const frame = frames[idx];
       if (playbackState.cancelled || session.closed || session.ws.readyState !== 1) {
         break;
       }
@@ -886,7 +888,11 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
         firstAudioOnsetMs = Math.round((performance.now() - turnStartMono) * 100) / 100;
       }
       if (this.frameIntervalMs > 0) {
-        await new Promise((r) => setTimeout(r, this.frameIntervalMs));
+        if (frames.length <= 5) {
+          await new Promise((r) => setTimeout(r, this.frameIntervalMs));
+        } else if ((idx + 1) % 5 === 0) {
+          await new Promise((r) => setTimeout(r, this.frameIntervalMs * 5));
+        }
       }
     }
 

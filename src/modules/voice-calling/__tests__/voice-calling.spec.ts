@@ -2497,5 +2497,22 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
         else process.env.PUBLIC_BASE_URL = prevBaseUrl;
       }
     });
+
+    it('rejects truncated Gemini JSON preambles like "Here is the JSON requested" and "Here is"', () => {
+      const engine = new VoiceAiEngineService();
+      const ambiguity = { uncertainEntities: [], needsClarification: false };
+
+      const p1 = (engine as any).parseStructuredGeminiPayload('Here is the JSON requested', ambiguity);
+      expect(p1.replyText).toBe('');
+
+      const p2 = (engine as any).parseStructuredGeminiPayload('Here is', ambiguity);
+      expect(p2.replyText).toBe('');
+
+      const p3 = (engine as any).parseStructuredGeminiPayload(
+        'Here is the JSON requested:\n```json\n{"replyText": "Namaste! Kahan jaana hai?", "confirmedUpdates": {}}\n```',
+        ambiguity,
+      );
+      expect(p3.replyText).toBe('Namaste! Kahan jaana hai?');
+    });
   });
 });

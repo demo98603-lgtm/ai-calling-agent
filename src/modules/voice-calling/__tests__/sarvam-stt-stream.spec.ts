@@ -1754,5 +1754,47 @@ describe('Phase 16 - Sarvam Saaras V4 STT & Twilio Media Streams Suite (Mocked /
         else process.env.SARVAM_API_KEY = prevSarvamKey;
       }
     });
+
+    it('does not cut active playback on raw speech_start or 2-char echo partial, only on 4+ char meaningful speech', async () => {
+      const prevProvider = process.env.VOICE_STT_PROVIDER;
+      const prevEnabled = process.env.SARVAM_STT_ENABLED;
+      const prevSttKey = process.env.SARVAM_STT_API_KEY;
+      const prevSarvamKey = process.env.SARVAM_API_KEY;
+      process.env.VOICE_STT_PROVIDER = 'sarvam_saaras';
+      process.env.SARVAM_STT_ENABLED = 'true';
+      process.env.SARVAM_STT_API_KEY = 'test-stt-key';
+      process.env.SARVAM_API_KEY = 'test-tts-key';
+      try {
+        const harness = createBridgeHarness();
+        const { call, sarvamEntry, twilioWs } = await openStartedStream(harness, {
+          callSid: 'CA-SAFE-BARGEIN-1',
+          streamSid: 'MZ-SAFE-BARGEIN-1',
+        });
+        const session = (harness.bridge as any).sessionsByCallId.get(call.id);
+        expect(session).toBeTruthy();
+
+        const playbackState = { turnId: 'turn-bargein-test', cancelled: false };
+        session.activePlayback = playbackState;
+
+        // Short 2-char echo partial must NOT cut off active playback
+        sarvamEntry.ws.emitJson({ event: 'transcript.partial', transcript: 'Ha', language_code: 'en-IN' });
+        expect(playbackState.cancelled).toBe(false);
+        expect(twilioWs.parsedSent().filter((m) => m.event === 'clear').length).toBe(0);
+
+        // Meaningful 4+ char customer speech DOES trigger barge-in
+        sarvamEntry.ws.emitJson({ event: 'transcript.partial', transcript: 'Hello', language_code: 'en-IN' });
+        expect(playbackState.cancelled).toBe(true);
+        expect(twilioWs.parsedSent().filter((m) => m.event === 'clear').length).toBe(1);
+      } finally {
+        if (prevProvider === undefined) delete process.env.VOICE_STT_PROVIDER;
+        else process.env.VOICE_STT_PROVIDER = prevProvider;
+        if (prevEnabled === undefined) delete process.env.SARVAM_STT_ENABLED;
+        else process.env.SARVAM_STT_ENABLED = prevEnabled;
+        if (prevSttKey === undefined) delete process.env.SARVAM_STT_API_KEY;
+        else process.env.SARVAM_STT_API_KEY = prevSttKey;
+        if (prevSarvamKey === undefined) delete process.env.SARVAM_API_KEY;
+        else process.env.SARVAM_API_KEY = prevSarvamKey;
+      }
+    });
   });
 });

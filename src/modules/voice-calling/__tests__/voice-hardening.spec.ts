@@ -12,6 +12,7 @@ import { VoiceWebhookLog } from '../entities/voice-webhook-log.entity';
 import { VoiceCallTag } from '../entities/voice-call-tag.entity';
 import { VoiceCampaignTag } from '../entities/voice-campaign-tag.entity';
 import { VoiceTagsService } from '../services/voice-tags.service';
+import { VoiceAiEngineService } from '../services/voice-ai-engine.service';
 import { VoiceCallingService } from '../services/voice-calling.service';
 import { VoiceCallingController } from '../voice-calling.controller';
 
@@ -258,6 +259,31 @@ describe('Voice Calling Phase E — Production Hardening (E1, E3, E4, E5)', () =
       });
       expect(res.items).toEqual([]);
       expect(await dataSource.getRepository(VoiceCall).count()).toBe(1);
+    });
+  });
+
+  describe('AI Engine Raw JSON Leak & Language Guard', () => {
+    it('extracts replyText safely from fenced/truncated JSON and never leaks raw JSON to transcript/TTS', () => {
+      const engine = new VoiceAiEngineService(mockPackagesService as never);
+      const parse = (engine as unknown as {
+        parseStructuredGeminiPayload: (
+          raw: string,
+          amb: { uncertainEntities: unknown[]; needsClarification: boolean },
+        ) => { replyText: string };
+      }).parseStructuredGeminiPayload.bind(engine);
+
+      const fenced = '```json { "replyText": "Aap kahan jaana chahte hain?", "confirmedUpdates": { "destination": null } } ```';
+      expect(parse(fenced, { uncertainEntities: [], needsClarification: false }).replyText).toBe(
+        'Aap kahan jaana chahte hain?',
+      );
+
+      const truncated = '```json\n{\n  "replyText": "Koi baat nahi, aapka budget kya hai?",\n  "confirmedUpdates": {';
+      expect(parse(truncated, { uncertainEntities: [], needsClarification: false }).replyText).toBe(
+        'Koi baat nahi, aapka budget kya hai?',
+      );
+
+      const noReplyText = '```json { "confirmedUpdates": {} } ```';
+      expect(parse(noReplyText, { uncertainEntities: [], needsClarification: false }).replyText).toBe('');
     });
   });
 });

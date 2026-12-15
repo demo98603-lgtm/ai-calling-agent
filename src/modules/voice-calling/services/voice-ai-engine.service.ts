@@ -414,12 +414,21 @@ export class VoiceAiEngineService {
     if (!this.isSimilarOrRepeatedQuestion(opts.candidate, opts.history, opts.reqs)) {
       return opts.candidate;
     }
+    const langInstruction =
+      opts.lang === 'hi' || opts.lang === 'hi-en'
+        ? 'Hindi/Hinglish ONLY (never Gujarati)'
+        : opts.lang === 'gu' || opts.lang === 'gu-en'
+          ? 'Gujarati ONLY (never Hindi)'
+          : opts.lang === 'ar'
+            ? 'Arabic'
+            : 'Indian English';
+
     // Attempt at most ONE context-aware regeneration when Gemini is available
     if (opts.apiKey && this.geminiService && opts.systemPrompt) {
       try {
         const regen = await this.geminiService.generateResponse({
           apiKey: opts.apiKey,
-          systemPrompt: `${opts.systemPrompt}\nCRITICAL: Your previous draft "${opts.candidate}" repeated recent phrasing or already-known details. Generate ONE fresh, natural, concise sentence (under 22 words) responding specifically to "${opts.utterance}" without repeating previous wording.`,
+          systemPrompt: `${opts.systemPrompt}\nCRITICAL: Your previous draft "${opts.candidate}" repeated recent phrasing or already-known details. Generate ONE fresh, natural, concise sentence (under 22 words) in ${langInstruction} responding specifically to "${opts.utterance}" without repeating previous wording. Return ONLY plain spoken text (NO JSON, NO markdown code blocks).`,
           history: opts.history.slice(-6).map((h) => ({
             role: h.speaker === 'customer' ? 'user' : 'model',
             text: h.text,
@@ -429,8 +438,19 @@ export class VoiceAiEngineService {
           maxTokens: 110,
           timeoutMs: 2200,
         });
-        const regenText = regen.text?.trim();
-        if (regenText && !this.isSimilarOrRepeatedQuestion(regenText, opts.history, opts.reqs)) {
+        const rawRegen = regen.text?.trim() || '';
+        // Defense-in-depth: if Gemini still returned JSON despite plain-text instruction, extract replyText safely
+        const parsedRegen = this.parseStructuredGeminiPayload(rawRegen, {
+          uncertainEntities: [],
+          needsClarification: false,
+        });
+        const regenText = parsedRegen.replyText.trim();
+        if (
+          regenText &&
+          !/^\s*(?:```|\{)/.test(regenText) &&
+          !/"replyText"\s*:/.test(regenText) &&
+          !this.isSimilarOrRepeatedQuestion(regenText, opts.history, opts.reqs)
+        ) {
           return regenText;
         }
       } catch {
@@ -1017,6 +1037,16 @@ export class VoiceAiEngineService {
     return asksBooking && (coreMissing || packages.length === 0);
   }
 
+  private extractReplyTextFallback(raw: string): string | null {
+    const match = /"replyText"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
+    if (!match?.[1]) return null;
+    try {
+      return (JSON.parse(`"${match[1]}"`) as string).trim() || null;
+    } catch {
+      return match[1].replace(/\\"/g, '"').replace(/\\n/g, ' ').trim() || null;
+    }
+  }
+
   private parseStructuredGeminiPayload(
     rawText: string,
     ambiguity: { uncertainEntities: UncertainSpeechEntity[]; needsClarification: boolean },
@@ -1025,10 +1055,19 @@ export class VoiceAiEngineService {
     confirmedUpdates: Record<string, unknown>;
     needsClarification: boolean;
   } {
-    const trimmed = rawText.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-    if (trimmed.startsWith('{')) {
+    const stripped = rawText
+      .trim()
+      .replace(/```(?:json)?/gi, '')
+      .replace(/```/g, '')
+      .trim();
+    const firstBrace = stripped.indexOf('{');
+    const lastBrace = stripped.lastIndexOf('}');
+    const jsonCandidate =
+      firstBrace >= 0 && lastBrace > firstBrace ? stripped.slice(firstBrace, lastBrace + 1) : stripped;
+
+    if (jsonCandidate.startsWith('{')) {
       try {
-        const parsed = JSON.parse(trimmed) as {
+        const parsed = JSON.parse(jsonCandidate) as {
           replyText?: unknown;
           confirmedUpdates?: Record<string, unknown>;
           needsClarification?: unknown;
@@ -1084,15 +1123,23 @@ export class VoiceAiEngineService {
           }
         }
         return {
-          replyText: typeof parsed.replyText === 'string' && parsed.replyText.trim() ? parsed.replyText.trim() : trimmed,
+          replyText: typeof parsed.replyText === 'string' && parsed.replyText.trim() ? parsed.replyText.trim() : '',
           confirmedUpdates: safeUpdates,
           needsClarification: Boolean(parsed.needsClarification),
         };
       } catch {
-        // Fallback cleanly to plain-text Gemini output
+        // Malformed or truncated JSON: extract replyText if present instead of leaking raw JSON
+        const extracted = this.extractReplyTextFallback(stripped);
+        if (extracted) {
+          return { replyText: extracted, confirmedUpdates: {}, needsClarification: false };
+        }
       }
     }
-    return { replyText: rawText.trim(), confirmedUpdates: {}, needsClarification: false };
+    if (/^\s*\{/.test(stripped) || /"replyText"\s*:/.test(stripped)) {
+      const extracted = this.extractReplyTextFallback(stripped);
+      return { replyText: extracted || '', confirmedUpdates: {}, needsClarification: false };
+    }
+    return { replyText: stripped, confirmedUpdates: {}, needsClarification: false };
   }
 
   async processTurn(input: VoiceTurnInput): Promise<VoiceTurnOutput> {
@@ -1285,6 +1332,8 @@ export class VoiceAiEngineService {
 
           if (parsedGem.needsClarification && !candidateReply) {
             candidateReply = this.buildClarificationReply(detectedLanguage, ambiguity.uncertainEntities);
+          } else if (!candidateReply) {
+            candidateReply = this.buildDeterministicReply(detectedLanguage, refinedReqs, packages, offerWhatsAppShare, baseExisting);
           }
 
           if (this.isPrematureBookingSuggestion(candidateReply, refinedReqs, packages)) {
@@ -1438,7 +1487,15 @@ export class VoiceAiEngineService {
       'You are Aarav, an experienced, warm human-like travel consultant at Jainam Tours & Travellers.',
       'Return valid JSON matching this schema: {"replyText": string, "confirmedUpdates": object, "needsClarification": boolean, "uncertainFields": string[]}.',
       'If asked whether you are AI, answer honestly. Never pretend to be human.',
-      `Respond naturally in ${lang} (prefer clean natural Hindi script for hi, Gujarati script for gu, warm Indian English for en) in 1-2 short sentences.`,
+      `Respond strictly in ${
+        lang === 'hi' || lang === 'hi-en'
+          ? 'natural conversational Hindi (Devanagari script or clean Hinglish) — NEVER switch to Gujarati'
+          : lang === 'gu' || lang === 'gu-en'
+            ? 'natural conversational Gujarati (Gujarati script) — NEVER switch to Hindi'
+            : lang === 'ar'
+              ? 'Arabic'
+              : 'warm Indian English'
+      } in 1-2 short sentences.`,
       history.length > 0
         ? 'Greeting was already spoken earlier. NEVER repeat greetings or echo earlier phrasing.'
         : 'Keep opening warm and brief.',

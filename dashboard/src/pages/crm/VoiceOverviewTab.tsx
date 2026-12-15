@@ -86,16 +86,6 @@ interface OverviewData {
     scheduledAt: string;
     notes?: string | null;
   }>;
-  latencyTelemetry?: {
-    source: 'live_call' | 'test';
-    measuredTurns: number;
-    successfulCalls: number;
-    avgMs: number;
-    medianMs: number;
-    p90Ms: number;
-    p95Ms: number;
-    maxMs: number;
-  };
 }
 
 interface Props {
@@ -216,26 +206,29 @@ export const VoiceOverviewTab: React.FC<Props> = ({ availableTags = [], onOpenCa
       >
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
           <span style={{ fontSize: 13, fontWeight: 600, color: '#0f172a' }}>Live System Status:</span>
-          {providers.map((p) => (
-            <span
-              key={p.provider}
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 5,
-                padding: '4px 10px',
-                borderRadius: 999,
-                fontSize: 12,
-                fontWeight: 600,
-                background: p.ok ? '#ecfdf5' : '#fef2f2',
-                color: p.ok ? '#047857' : '#b91c1c',
-                border: `1px solid ${p.ok ? '#a7f3d0' : '#fecaca'}`,
-              }}
-            >
-              {p.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
-              {p.provider.toUpperCase()}: {p.ok ? 'Connected' : 'Disconnected'}
-            </span>
-          ))}
+          {providers.map((p) => {
+            const notConfigured = !p.ok && p.details === 'Not Configured';
+            return (
+              <span
+                key={p.provider}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 5,
+                  padding: '4px 10px',
+                  borderRadius: 999,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  background: p.ok ? '#ecfdf5' : notConfigured ? '#f8fafc' : '#fef2f2',
+                  color: p.ok ? '#047857' : notConfigured ? '#475569' : '#b91c1c',
+                  border: `1px solid ${p.ok ? '#a7f3d0' : notConfigured ? '#cbd5e1' : '#fecaca'}`,
+                }}
+              >
+                {p.ok ? <CheckCircle2 size={13} /> : <XCircle size={13} />}
+                {p.provider.toUpperCase()}: {p.ok ? 'Connected' : p.details || 'Disconnected'}
+              </span>
+            );
+          })}
           {sttStatus && (
             <span
               title={sttStatus.usageDisclaimer || ''}
@@ -526,29 +519,6 @@ export const VoiceOverviewTab: React.FC<Props> = ({ availableTags = [], onOpenCa
               </div>
             )}
           </div>
-        </div>
-      )}
-
-      {data && (
-        <div style={{ padding: 16, borderRadius: 10, border: '1px solid #e2e8f0', background: '#fff' }}>
-          <h3 style={{ margin: '0 0 8px', fontSize: 16, color: '#0f172a' }}>
-            Live Call Server Turn Telemetry (Twilio HTTP Webhook)
-          </h3>
-          {!data.latencyTelemetry || data.latencyTelemetry.measuredTurns === 0 ? (
-            <div style={{ fontSize: 13, color: '#64748b' }}>
-              No live call turns recorded in this server session yet (test metrics are excluded).
-            </div>
-          ) : (
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, fontSize: 13 }}>
-              <div><strong>Measured Turns:</strong> {data.latencyTelemetry.measuredTurns}</div>
-              <div><strong>Successful Calls:</strong> {data.latencyTelemetry.successfulCalls}</div>
-              <div><strong>Average:</strong> {Math.round(data.latencyTelemetry.avgMs)} ms</div>
-              <div><strong>Median:</strong> {Math.round(data.latencyTelemetry.medianMs)} ms</div>
-              <div><strong>p90:</strong> {Math.round(data.latencyTelemetry.p90Ms)} ms</div>
-              <div><strong>p95:</strong> {Math.round(data.latencyTelemetry.p95Ms)} ms</div>
-              <div><strong>Max:</strong> {Math.round(data.latencyTelemetry.maxMs)} ms</div>
-            </div>
-          )}
         </div>
       )}
     </div>

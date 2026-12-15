@@ -186,6 +186,7 @@ export class VoiceCallingController {
     const twilio = await this.voiceService.getProvider('twilio').healthCheck();
     const geminiOk = Boolean(process.env.GEMINI_API_KEY);
     const sarvamOk = Boolean(process.env.SARVAM_API_KEY);
+    const livekitOk = Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET);
     if (this.sarvamSttService?.hydrateUsageStateFromDb) {
       await this.sarvamSttService.hydrateUsageStateFromDb().catch(() => undefined);
     }
@@ -209,6 +210,7 @@ export class VoiceCallingController {
     return {
       status: 'ok',
       providers: [
+        { ok: livekitOk, provider: 'livekit', details: livekitOk ? 'Connected' : 'Not Configured' },
         { ok: geminiOk, provider: 'gemini', details: geminiOk ? 'Connected' : 'Disconnected' },
         { ok: sarvamOk, provider: 'sarvam', details: sarvamOk ? 'Connected' : 'Disconnected' },
         { ...twilio, details: twilio.ok ? 'Connected' : 'Disconnected' },

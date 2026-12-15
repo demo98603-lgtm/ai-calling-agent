@@ -1468,6 +1468,7 @@ export class VoiceCallingService {
       contactTags,
       agentName: settings.agentName,
       providerStatus: {
+        livekit: Boolean(process.env.LIVEKIT_URL && process.env.LIVEKIT_API_KEY && process.env.LIVEKIT_API_SECRET),
         gemini: Boolean(process.env.GEMINI_API_KEY),
         sarvam: Boolean(process.env.SARVAM_API_KEY),
         twilio: Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN),

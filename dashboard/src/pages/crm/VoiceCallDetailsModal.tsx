@@ -31,6 +31,8 @@ export interface CallDetailsPayload {
     employeeNotes?: string | null;
     archivedAt?: string | null;
     recordingUrl?: string | null;
+    recordingConsent?: boolean;
+    transferReason?: string | null;
     whatsappShared?: boolean;
     extractedRequirements?: Record<string, unknown>;
     recommendedPackageIds?: string[];
@@ -74,6 +76,7 @@ export interface CallDetailsPayload {
   contactTags?: VoiceTagItem[];
   agentName?: string;
   providerStatus?: {
+    livekit?: boolean;
     gemini: boolean;
     sarvam: boolean;
     twilio: boolean;
@@ -575,11 +578,29 @@ export const VoiceCallDetailsModal: React.FC<VoiceCallDetailsModalProps> = ({
               </div>
               <div style={{ fontSize: 12, display: 'grid', gap: 5, color: '#334155' }}>
                 <div><strong>Agent Name:</strong> {agentName || 'Jainam AI'}</div>
+                <div><strong>LiveKit:</strong> {providerStatus?.livekit ? 'Connected' : 'Not Configured'}</div>
                 <div><strong>Gemini AI:</strong> {providerStatus?.gemini ? 'Connected' : 'Disconnected'}</div>
                 <div><strong>Sarvam AI:</strong> {providerStatus?.sarvam ? 'Connected' : 'Disconnected'}</div>
                 <div><strong>Twilio:</strong> {providerStatus?.twilio ? 'Connected' : 'Disconnected'}</div>
                 <div><strong>Language:</strong> {call.language?.toUpperCase() || 'N/A'}</div>
                 <div><strong>Turn Count:</strong> {transcripts.length}</div>
+                <div>
+                  <strong>Recording:</strong>{' '}
+                  {call.recordingUrl ? 'Recorded' : call.recordingConsent && isLive ? 'Active' : 'Not Recorded'}
+                </div>
+                <div>
+                  <strong>Human Handover:</strong>{' '}
+                  {call.status === 'transferring'
+                    ? 'Transferring'
+                    : call.status === 'transferred'
+                      ? `Handed Over${call.transferReason ? ` (${call.transferReason})` : ''}`
+                      : 'AI Managed'}
+                </div>
+                {call.recordingUrl && (
+                  <div style={{ marginTop: 6 }}>
+                    <audio controls preload="none" src={call.recordingUrl} style={{ width: '100%', height: 32 }} />
+                  </div>
+                )}
               </div>
             </div>
           </div>

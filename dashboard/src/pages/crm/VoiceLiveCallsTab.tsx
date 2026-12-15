@@ -2,15 +2,18 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Clock,
+  Eye,
+  Mic,
   Phone,
   PhoneCall,
   PhoneForwarded,
   PhoneIncoming,
   PhoneOff,
   PhoneOutgoing,
+  Radio,
   RefreshCw,
   Search,
-  Eye,
+  Volume2,
 } from 'lucide-react';
 import { TagBadgeList, useVoiceRolePermissions, type VoiceTagItem } from './VoiceTagManager';
 
@@ -29,6 +32,9 @@ export interface LiveVoiceCallItem {
   durationSeconds: number;
   summary?: string | null;
   outcome?: string | null;
+  recordingUrl?: string | null;
+  recordingConsent?: boolean;
+  transferReason?: string | null;
   startedAt?: string | null;
   answeredAt?: string | null;
   endedAt?: string | null;
@@ -90,7 +96,25 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
   const [sortBy, setSortBy] = useState<'createdAt' | 'durationSeconds'>('createdAt');
   const [sortOrder, setSortOrder] = useState<'DESC' | 'ASC'>('DESC');
   const [endingId, setEndingId] = useState<string | null>(null);
+  const [livekitStatus, setLivekitStatus] = useState<'connected' | 'not_configured' | 'unknown'>('unknown');
   const [, setTick] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/voice/health', { credentials: 'include' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (!active || !d || !Array.isArray(d.providers)) return;
+        const lk = d.providers.find((p: { provider?: string; ok?: boolean }) => p.provider === 'livekit');
+        if (lk) setLivekitStatus(lk.ok ? 'connected' : 'not_configured');
+      })
+      .catch(() => {
+        // non-blocking health fetch
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const inFlightRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
@@ -285,6 +309,23 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
                   ? 'Reconnecting...'
                   : 'Sync Error'}
             </span>
+            <span
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 5,
+                padding: '3px 10px',
+                borderRadius: 999,
+                fontSize: 12,
+                fontWeight: 600,
+                background: livekitStatus === 'connected' ? '#ecfdf5' : '#f8fafc',
+                color: livekitStatus === 'connected' ? '#047857' : '#475569',
+                border: `1px solid ${livekitStatus === 'connected' ? '#a7f3d0' : '#cbd5e1'}`,
+              }}
+            >
+              <Radio size={12} />
+              LiveKit: {livekitStatus === 'connected' ? 'Connected' : livekitStatus === 'not_configured' ? 'Not Configured' : 'Checking...'}
+            </span>
           </div>
           <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
             Last Updated: {lastUpdated ? lastUpdated.toLocaleTimeString() : 'Connecting...'}
@@ -426,6 +467,8 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>Language</th>
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>Stage</th>
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>Call Status</th>
+              <th style={{ padding: '12px 14px', fontWeight: 600 }}>AI / Handover</th>
+              <th style={{ padding: '12px 14px', fontWeight: 600 }}>Recording</th>
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>Duration</th>
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>AI Agent</th>
               <th style={{ padding: '12px 14px', fontWeight: 600 }}>Started At</th>
@@ -435,13 +478,13 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
           <tbody>
             {loading ? (
               <tr>
-                <td colSpan={10} style={{ padding: 28, textAlign: 'center', color: '#64748b' }}>
+                <td colSpan={12} style={{ padding: 28, textAlign: 'center', color: '#64748b' }}>
                   Loading live calls...
                 </td>
               </tr>
             ) : calls.length === 0 ? (
               <tr>
-                <td colSpan={10} style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>
+                <td colSpan={12} style={{ padding: 36, textAlign: 'center', color: '#64748b' }}>
                   <Phone size={28} style={{ opacity: 0.4, marginBottom: 8 }} />
                   <div style={{ fontWeight: 600, color: '#334155' }}>No active calls right now</div>
                   <div style={{ fontSize: 12, marginTop: 4 }}>
@@ -504,6 +547,31 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
                         {c.status === 'transferring' ? <PhoneForwarded size={12} /> : <PhoneCall size={12} />}
                         {badge.label}
                       </span>
+                    </td>
+                    <td style={{ padding: '12px 14px', fontSize: 12 }}>
+                      {c.status === 'transferring' || c.status === 'transferred' ? (
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#7e22ce', fontWeight: 600 }}>
+                          <PhoneForwarded size={12} />
+                          {c.status === 'transferring' ? 'Human Handover' : 'Transferred'}
+                        </span>
+                      ) : c.status === 'in_progress' ? (
+                        c.conversationStage === 'greeting' || c.conversationStage === 'recommendation' ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#0369a1', fontWeight: 600 }}>
+                            <Volume2 size={12} />
+                            AI Speaking
+                          </span>
+                        ) : (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4, color: '#047857', fontWeight: 600 }}>
+                            <Mic size={12} />
+                            AI Listening
+                          </span>
+                        )
+                      ) : (
+                        <span style={{ color: '#64748b' }}>Connecting</span>
+                      )}
+                    </td>
+                    <td style={{ padding: '12px 14px', fontSize: 12, color: '#475569' }}>
+                      {c.recordingUrl ? 'Recorded' : c.recordingConsent ? 'Active' : 'Off'}
                     </td>
                     <td style={{ padding: '12px 14px', fontFamily: 'monospace', color: '#0f172a' }}>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>

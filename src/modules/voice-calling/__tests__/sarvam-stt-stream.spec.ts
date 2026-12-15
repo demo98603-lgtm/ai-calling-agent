@@ -1695,7 +1695,7 @@ describe('Phase 16 - Sarvam Saaras V4 STT & Twilio Media Streams Suite (Mocked /
         });
 
         // Tuned VAD defaults reduce false noise triggers while keeping turn-taking responsive
-        expect(sarvamEntry.url).toContain('silence_duration_ms=800');
+        expect(sarvamEntry.url).toContain('silence_duration_ms=650');
         expect(sarvamEntry.url).toContain('min_speech_duration_ms=180');
         expect(sarvamEntry.url).toContain('threshold=0.5');
 

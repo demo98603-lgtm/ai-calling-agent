@@ -41,6 +41,7 @@ interface VoiceLiveCallsTabProps {
   agentName?: string;
   onOpenCallDetails: (id: string) => void;
   onStatusMessage: (msg: string) => void;
+  onLiveCountChange?: (count: number) => void;
 }
 
 const LIVE_STATUSES = ['queued', 'initiated', 'ringing', 'answered', 'in_progress', 'transferring'];
@@ -72,6 +73,7 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
   agentName = 'Jainam AI',
   onOpenCallDetails,
   onStatusMessage,
+  onLiveCountChange,
 }) => {
   const { canWrite } = useVoiceRolePermissions();
   const [calls, setCalls] = useState<LiveVoiceCallItem[]>([]);
@@ -144,7 +146,16 @@ export const VoiceLiveCallsTab: React.FC<VoiceLiveCallsTabProps> = ({
             map.set(item.id, item);
           }
         }
-        setCalls(Array.from(map.values()));
+        const nextCalls = Array.from(map.values());
+        setCalls(nextCalls);
+        if (
+          statusFilter === 'all' &&
+          directionFilter === 'all' &&
+          languageFilter === 'all' &&
+          !debouncedSearch
+        ) {
+          onLiveCountChange?.(nextCalls.length);
+        }
         setConnectionState('live');
         setLastUpdated(new Date());
       } catch (err) {

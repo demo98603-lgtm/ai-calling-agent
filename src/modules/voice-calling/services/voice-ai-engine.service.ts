@@ -1339,8 +1339,8 @@ export class VoiceAiEngineService {
           })),
           message: rawTranscript,
           temperature: 0.25,
-          maxTokens: 200,
-          timeoutMs: 2600,
+          maxTokens: 130,
+          timeoutMs: 1800,
           thinkingBudget: 0,
           responseMimeType: 'application/json',
         });

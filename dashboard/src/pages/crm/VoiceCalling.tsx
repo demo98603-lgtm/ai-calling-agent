@@ -42,6 +42,7 @@ export const VoiceCalling: React.FC = () => {
   const [outboundPhone, setOutboundPhone] = useState('');
   const [outboundPending, setOutboundPending] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
+  const [liveCountOverride, setLiveCountOverride] = useState<number | null>(null);
 
   const loadTags = async () => {
     try {
@@ -57,8 +58,9 @@ export const VoiceCalling: React.FC = () => {
 
   const loadAll = async () => {
     try {
-      const [callsRes, setRes, campRes, tagsRes] = await Promise.all([
+      const [callsRes, liveRes, setRes, campRes, tagsRes] = await Promise.all([
         fetch('/api/voice/calls?take=50', { credentials: 'include' }),
+        fetch('/api/voice/calls?liveOnly=true&take=100', { credentials: 'include' }),
         fetch('/api/voice/settings', { credentials: 'include' }),
         fetch('/api/voice/campaigns', { credentials: 'include' }),
         fetch('/api/voice/tags', { credentials: 'include' }),
@@ -66,6 +68,10 @@ export const VoiceCalling: React.FC = () => {
       if (callsRes.ok) {
         const data = await callsRes.json();
         setCalls(data.items || []);
+      }
+      if (liveRes.ok) {
+        const liveData = await liveRes.json();
+        setLiveCountOverride(Array.isArray(liveData.items) ? liveData.items.length : 0);
       }
       if (setRes.ok) setSettings(await setRes.json());
       if (campRes.ok) setCampaigns(await campRes.json());
@@ -285,7 +291,7 @@ export const VoiceCalling: React.FC = () => {
               textTransform: 'capitalize',
             }}
           >
-            {k === 'live' ? `Live Calls (${liveCalls.length})` : k}
+            {k === 'live' ? `Live Calls (${liveCountOverride ?? liveCalls.length})` : k}
           </button>
         ))}
       </div>
@@ -303,6 +309,7 @@ export const VoiceCalling: React.FC = () => {
           agentName={settings?.agentName}
           onOpenCallDetails={(id) => void openCallDetails(id)}
           onStatusMessage={(msg) => setStatusMsg(msg)}
+          onLiveCountChange={(count) => setLiveCountOverride(count)}
         />
       )}
 

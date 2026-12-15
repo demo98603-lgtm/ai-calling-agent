@@ -7,13 +7,30 @@ import { useToast } from '../../hooks/useToast';
 import { useWhatsAppAccount } from '../../contexts/WhatsAppAccountContext';
 import './CrmShared.css';
 
+interface QuotationFormState {
+  contactId: string;
+  packageId: string;
+  customerName: string;
+  contactNumber: string;
+  destination: string;
+  packageName: string;
+  travelDate: string;
+  travellers: number | string;
+  rooms: number | string;
+  packagePrice: number | string;
+  discount: number | string;
+  taxes: number | string;
+  validUntil: string;
+  termsAndConditions: string;
+}
+
 export function CrmQuotations() {
   const queryClient = useQueryClient();
   const toast = useToast();
   const { selectedSessionId, activeSession } = useWhatsAppAccount();
   const [statusFilter, setStatusFilter] = useState('all');
   const [showModal, setShowModal] = useState(false);
-  const [form, setForm] = useState<any>({
+  const [form, setForm] = useState<QuotationFormState>({
     contactId: '',
     packageId: '',
     customerName: '',
@@ -64,7 +81,7 @@ export function CrmQuotations() {
       setShowModal(false);
       toast.success('Quotation created');
     },
-    onError: (e: any) => toast.error(e.message || 'Failed to create quotation'),
+    onError: (e: Error) => toast.error(e.message || 'Failed to create quotation'),
   });
 
   const sendMutation = useMutation({
@@ -74,7 +91,7 @@ export function CrmQuotations() {
       queryClient.invalidateQueries({ queryKey: ['crm-contacts'] });
       toast.success('Quotation sent on WhatsApp & CRM status updated to Quote Sent!');
     },
-    onError: (e: any) => toast.error(e.message || 'Failed to send quotation on WhatsApp'),
+    onError: (e: Error) => toast.error(e.message || 'Failed to send quotation on WhatsApp'),
   });
 
   const quotes = data?.items || [];

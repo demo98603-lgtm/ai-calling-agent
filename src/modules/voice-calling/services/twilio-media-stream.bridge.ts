@@ -26,7 +26,7 @@ import { VoiceCallingService } from './voice-calling.service';
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
 export const SPEECH_RMS_THRESHOLD = 0.01;
 export const BARGE_IN_RMS_THRESHOLD = 0.045;
-export const SILENCE_HANGOVER_MS = 900;
+export const SILENCE_HANGOVER_MS = 650;
 export const ECHO_TAIL_GUARD_MS = 300;
 
 export function computePcm16Rms(pcm16: Buffer): number {
@@ -361,6 +361,38 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
 
             const settings = await this.voiceService.getOrCreateSettings().catch(() => null);
             newSession.settings = settings;
+
+            // Start initial greeting immediately in parallel with STT WebSocket handshake
+            // so the caller hears the AI agent right away without waiting for Sarvam WS connect.
+            let greetingPromise: Promise<unknown> = Promise.resolve();
+            if (!greetingSent) {
+              greetingSent = true;
+              const extra = (settings?.extraConfig || {}) as Record<string, any>;
+              const isJarvis =
+                extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings?.agentName || '');
+              const greetingsMap = (extra.greetings || {}) as Record<string, string>;
+              const langKey =
+                call.language === 'gu' || call.language === 'gu-en'
+                  ? 'gu'
+                  : call.language === 'hi' || call.language === 'hi-en'
+                    ? 'hi'
+                    : 'en';
+              let greeting =
+                greetingsMap[langKey] ||
+                settings?.greetingMessage ||
+                'Namaste! Thank you for calling Jainam Tours & Travellers. How can I help you plan your trip?';
+              if (isJarvis && !/jarvis/i.test(greeting)) {
+                greeting =
+                  greetingsMap.en ||
+                  'Hi, I am Priya, an AI Business Development Executive calling on behalf of Jarvis Technolabs. Is this the right time to talk?';
+              }
+              greetingPromise = this.streamTtsToTwilio(newSession, greeting, call.language || 'en', performance.now()).catch(
+                (greetErr) => {
+                  this.logger.warn(`Initial greeting stream error callId=${call.id}: ${(greetErr as Error).message}`);
+                },
+              );
+            }
+
             const sttSession = await this.sarvamStt.openSession({
               callId: call.id,
               callSid,
@@ -423,31 +455,10 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
               return;
             }
             newSession.sttSession = sttSession;
-            await this.voiceService.markCallInProgress?.(call.id).catch(() => undefined);
-
-            if (!greetingSent) {
-              greetingSent = true;
-              const extra = (settings?.extraConfig || {}) as Record<string, any>;
-              const isJarvis =
-                extra.personaMode === 'jarvis_bde' || /priya|jarvis/i.test(settings?.agentName || '');
-              const greetingsMap = (extra.greetings || {}) as Record<string, string>;
-              const langKey =
-                call.language === 'gu' || call.language === 'gu-en'
-                  ? 'gu'
-                  : call.language === 'hi' || call.language === 'hi-en'
-                    ? 'hi'
-                    : 'en';
-              let greeting =
-                greetingsMap[langKey] ||
-                settings?.greetingMessage ||
-                'Namaste! Thank you for calling Jainam Tours & Travellers. How can I help you plan your trip?';
-              if (isJarvis && !/jarvis/i.test(greeting)) {
-                greeting =
-                  greetingsMap.en ||
-                  'Hi, I am Priya, an AI Business Development Executive calling on behalf of Jarvis Technolabs. Is this the right time to talk?';
-              }
-              await this.streamTtsToTwilio(newSession, greeting, call.language || 'en', performance.now());
-            }
+            await Promise.all([
+              this.voiceService.markCallInProgress?.(call.id).catch(() => undefined),
+              greetingPromise,
+            ]);
           } catch (startErr) {
             const safeMsg = redactSarvamSecrets((startErr as Error).message || 'Stream setup failed');
             this.logger.warn(`Failed initializing Twilio stream callSid=${callSid}: ${safeMsg}`);

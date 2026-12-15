@@ -171,10 +171,13 @@ describe('Voice Calling Phase C — Reports Accuracy, IST Timezone & Analytics',
       );
 
       await pgService.getReportsSummary({ range: 'custom', startDate: '2026-12-01', endDate: '2026-12-02' });
-      expect(fakeQb.where).toHaveBeenCalledWith('c.createdAt >= :start AND c.createdAt <= :end', {
-        start: expect.any(Date) as Date,
-        end: expect.any(Date) as Date,
-      });
+      expect(fakeQb.where).toHaveBeenCalledWith(
+        'COALESCE(c."createdAt", c."startedAt") >= :start AND COALESCE(c."createdAt", c."startedAt") <= :end',
+        {
+          start: expect.any(Date) as Date,
+          end: expect.any(Date) as Date,
+        },
+      );
     });
   });
 
@@ -334,6 +337,44 @@ describe('Voice Calling Phase C — Reports Accuracy, IST Timezone & Analytics',
       ) as ApiKeyRole | undefined;
       expect(summaryRole).toBe(ApiKeyRole.VIEWER);
       expect(exportRole).toBe(ApiKeyRole.VIEWER);
+    });
+
+    it('includes calls with NULL createdAt and valid startedAt in both Overview and Reports', async () => {
+      const callRepo = dataSource.getRepository(VoiceCall);
+      const started = new Date('2026-12-11T09:00:00.000Z');
+      const saved = await callRepo.save(
+        callRepo.create({
+          provider: 'twilio',
+          providerCallId: 'CA-NULL-CREATED-1',
+          direction: 'outbound',
+          status: 'completed',
+          phoneNumber: '+919900011223',
+          phoneE164: '+919900011223',
+          language: 'gu',
+          conversationStage: 'closing',
+          durationSeconds: 45,
+          startedAt: started,
+          answeredAt: started,
+          endedAt: new Date('2026-12-11T09:00:45.000Z'),
+        }),
+      );
+      await dataSource.query('UPDATE voice_calls SET createdAt = NULL WHERE id = ?', [saved.id]);
+
+      const report = await voiceService.getReportsSummary({
+        range: 'custom',
+        startDate: '2026-12-11',
+        endDate: '2026-12-11',
+      });
+      expect(report.kpis.totalCalls).toBe(1);
+      expect(report.kpis.completedCalls).toBe(1);
+
+      const overview = await voiceService.getOverviewStats({
+        range: 'custom',
+        startDate: '2026-12-11',
+        endDate: '2026-12-11',
+      });
+      expect(overview.totalCalls).toBe(1);
+      expect(overview.completedCalls).toBe(1);
     });
   });
 });

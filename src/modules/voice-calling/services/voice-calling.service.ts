@@ -297,6 +297,7 @@ export class VoiceCallingService {
     const contact = await this.findCrmContactByPhone(phoneE164);
     const settings = await this.getOrCreateSettings();
 
+    const now = new Date();
     const call = this.callRepo.create({
       provider: payload.provider,
       providerCallId: payload.providerCallId,
@@ -309,8 +310,10 @@ export class VoiceCallingService {
       assignedEmployeeId: contact?.assignedAgentId || null,
       language: 'en',
       conversationStage: 'greeting',
-      startedAt: new Date(),
-      answeredAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
+      startedAt: now,
+      answeredAt: now,
       recordingConsent: Boolean(payload.recordingConsent),
     });
 
@@ -363,6 +366,7 @@ export class VoiceCallingService {
       }
     }
 
+    const now = new Date();
     const call = this.callRepo.create({
       provider: settings.provider,
       direction: 'outbound',
@@ -375,7 +379,9 @@ export class VoiceCallingService {
       campaignId: params.campaignId || null,
       language: params.language || 'en',
       conversationStage: 'greeting',
-      startedAt: new Date(),
+      createdAt: now,
+      updatedAt: now,
+      startedAt: now,
     });
     const saved = await this.callRepo.save(call);
 
@@ -1063,13 +1069,16 @@ export class VoiceCallingService {
     isPostgres: boolean,
   ) {
     if (isPostgres) {
-      qb.andWhere(`${alias}."createdAt" >= :rangeStart AND ${alias}."createdAt" <= :rangeEnd`, {
-        rangeStart: start,
-        rangeEnd: end,
-      });
+      qb.andWhere(
+        `COALESCE(${alias}."createdAt", ${alias}."startedAt") >= :rangeStart AND COALESCE(${alias}."createdAt", ${alias}."startedAt") <= :rangeEnd`,
+        {
+          rangeStart: start,
+          rangeEnd: end,
+        },
+      );
     } else {
       qb.andWhere(
-        `julianday(${alias}.createdAt) >= julianday(:rangeStartIso) AND julianday(${alias}.createdAt) <= julianday(:rangeEndIso)`,
+        `julianday(COALESCE(${alias}.createdAt, ${alias}.startedAt)) >= julianday(:rangeStartIso) AND julianday(COALESCE(${alias}.createdAt, ${alias}.startedAt)) <= julianday(:rangeEndIso)`,
         {
           rangeStartIso: start.toISOString(),
           rangeEndIso: end.toISOString(),
@@ -1854,12 +1863,18 @@ export class VoiceCallingService {
 
     const qb = this.callRepo.createQueryBuilder('c');
     if (isPostgres) {
-      qb.where('c.createdAt >= :start AND c.createdAt <= :end', { start, end });
-    } else {
-      qb.where('julianday(c.createdAt) >= julianday(:startIso) AND julianday(c.createdAt) <= julianday(:endIso)', {
-        startIso: start.toISOString(),
-        endIso: end.toISOString(),
+      qb.where('COALESCE(c."createdAt", c."startedAt") >= :start AND COALESCE(c."createdAt", c."startedAt") <= :end', {
+        start,
+        end,
       });
+    } else {
+      qb.where(
+        'julianday(COALESCE(c.createdAt, c.startedAt)) >= julianday(:startIso) AND julianday(COALESCE(c.createdAt, c.startedAt)) <= julianday(:endIso)',
+        {
+          startIso: start.toISOString(),
+          endIso: end.toISOString(),
+        },
+      );
     }
     // Reports exclude soft-archived calls so archived records do not distort active analytics.
     qb.andWhere('c.archivedAt IS NULL');
@@ -2005,7 +2020,8 @@ export class VoiceCallingService {
       agentMap.set(agentKey, aEntry);
 
       // Daily trend bucketed by Asia/Kolkata calendar date
-      const createdDate = c.createdAt ? new Date(c.createdAt) : start;
+      const effectiveCreated = c.createdAt || c.startedAt;
+      const createdDate = effectiveCreated ? new Date(effectiveCreated) : start;
       const dateKey = this.toIstDateKey(createdDate);
       const dEntry = dailyMap.get(dateKey) || { date: dateKey, total: 0, inbound: 0, outbound: 0, answered: 0, missed: 0, failed: 0 };
       dEntry.total++;
@@ -2360,6 +2376,7 @@ ${transcriptText}`;
       stage,
       confidence: confidence ?? null,
       timestampMs: Date.now() % 1000000000,
+      createdAt: new Date(),
     });
     return this.transcriptRepo.save(row);
   }

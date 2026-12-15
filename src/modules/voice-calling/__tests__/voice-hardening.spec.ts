@@ -284,6 +284,14 @@ describe('Voice Calling Phase E — Production Hardening (E1, E3, E4, E5)', () =
 
       const noReplyText = '```json { "confirmedUpdates": {} } ```';
       expect(parse(noReplyText, { uncertainEntities: [], needsClarification: false }).replyText).toBe('');
+
+      const fixBudget = (engine as unknown as {
+        fixMismatchedBudgetInReply: (reply: string, reqs: Record<string, unknown>) => string;
+      }).fixMismatchedBudgetInReply.bind(engine);
+      expect(fixBudget('₹3,000,000 budget note kar liya hai.', { budget: 300000 })).toBe(
+        '₹3,00,000 budget note kar liya hai.',
+      );
+      expect(fixBudget('₹3 lakh budget confirm hai.', { budget: 300000 })).toBe('₹3 lakh budget confirm hai.');
     });
   });
 });

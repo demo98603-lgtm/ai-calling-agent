@@ -24,10 +24,10 @@ import {
 import { VoiceCallingService } from './voice-calling.service';
 
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
-export const SPEECH_RMS_THRESHOLD = 0.015;
-export const BARGE_IN_RMS_THRESHOLD = 0.065;
+export const SPEECH_RMS_THRESHOLD = 0.01;
+export const BARGE_IN_RMS_THRESHOLD = 0.045;
 export const SILENCE_HANGOVER_MS = 900;
-export const ECHO_TAIL_GUARD_MS = 450;
+export const ECHO_TAIL_GUARD_MS = 300;
 
 export function computePcm16Rms(pcm16: Buffer): number {
   const sampleCount = Math.floor(pcm16.length / 2);
@@ -515,6 +515,7 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
         const markName = String(markObj.name || '').trim();
         if (!markName || !session.pendingMarkName || markName === session.pendingMarkName) {
           session.pendingMarkName = null;
+          session.speechGateOpenUntilMono = 0;
           session.playbackTailUntilMono = performance.now() + ECHO_TAIL_GUARD_MS;
         }
         return;

@@ -1037,6 +1037,25 @@ export class VoiceAiEngineService {
     return asksBooking && (coreMissing || packages.length === 0);
   }
 
+  private fixMismatchedBudgetInReply(reply: string, reqs: Record<string, unknown>): string {
+    if (typeof reqs.budget !== 'number' || !Number.isFinite(reqs.budget) || reqs.budget <= 0) {
+      return reply;
+    }
+    const actual = Math.round(reqs.budget);
+    const formattedActual = actual.toLocaleString('en-IN');
+    return reply.replace(
+      /(₹|Rs\.?|INR)\s*([\d,]+)(?!\s*(?:lakh|lakhs|lac|crore|k\b))/gi,
+      (full, prefix: string, numStr: string) => {
+        const spoken = Number(numStr.replace(/,/g, ''));
+        if (!Number.isFinite(spoken) || spoken <= 0) return full;
+        if (spoken === actual * 10 || spoken * 10 === actual) {
+          return `${prefix === '₹' ? '₹' : `${prefix} `}${formattedActual}`;
+        }
+        return full;
+      },
+    );
+  }
+
   private extractReplyTextFallback(raw: string): string | null {
     const match = /"replyText"\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(raw);
     if (!match?.[1]) return null;
@@ -1340,7 +1359,7 @@ export class VoiceAiEngineService {
             candidateReply = this.buildDeterministicReply(detectedLanguage, refinedReqs, packages, offerWhatsAppShare, baseExisting);
           }
 
-          const safeReply = await this.preventRepetitionWithRegen({
+          const safeReplyRaw = await this.preventRepetitionWithRegen({
             candidate: candidateReply,
             utterance: rawTranscript,
             history,
@@ -1349,6 +1368,7 @@ export class VoiceAiEngineService {
             apiKey,
             systemPrompt,
           });
+          const safeReply = this.fixMismatchedBudgetInReply(safeReplyRaw, refinedReqs);
           const geminiMs = Math.round((performance.now() - geminiStart) * 100) / 100;
           return {
             replyText: safeReply,
@@ -1500,7 +1520,7 @@ export class VoiceAiEngineService {
         ? 'Greeting was already spoken earlier. NEVER repeat greetings or echo earlier phrasing.'
         : 'Keep opening warm and brief.',
       'HUMAN CONSULTANT RULES:',
-      '1. Answer the customer\'s direct question FIRST using the verified packages below. If the customer just shared new details, briefly acknowledge ONLY those new details, then ask ONLY ONE next missing question. NEVER pretend old CRM profile details were newly stated in this turn.',
+      '1. Speak like a real human travel consultant on a phone call (NOT a scripted bot). Answer the customer\'s direct question FIRST using the verified packages below. If the customer shared new details, briefly acknowledge ONLY those new details, then ask STRICTLY ONE short question per turn (NEVER combine two questions like "kitne log aur kitne din" in one turn). NEVER pretend old CRM profile details were newly stated in this turn.',
       isPackageQuestion
         ? '1b. The customer is asking what plans/packages are available right now — list 2-3 verified package options below clearly with destination/duration/starting price, then ask which destination they prefer.'
         : '1b. Keep replies crisp (1-2 short natural sentences) with no unnecessary filler.',
@@ -1512,7 +1532,16 @@ export class VoiceAiEngineService {
       '7. NEVER re-ask any field already present in CONFIRMED REQUIREMENTS.',
       `Current stage: ${stage}. STT Confidence: ${confidence === null ? 'unavailable' : confidence.toFixed(2)}.`,
       `Known CRM customer: ${contact ? `${contact.name} (${contact.leadStatus})` : 'New caller'}.`,
-      `CONFIRMED REQUIREMENTS: ${JSON.stringify(reqs)}.`,
+      `CONFIRMED REQUIREMENTS: ${JSON.stringify(
+        typeof reqs.budget === 'number' && reqs.budget > 0
+          ? {
+              ...reqs,
+              budgetFormatted: `INR ${Number(reqs.budget).toLocaleString('en-IN')}${
+                reqs.budget >= 100000 ? ` (${Number((reqs.budget / 100000).toFixed(2))} lakh)` : ''
+              }`,
+            }
+          : reqs,
+      )}.`,
       `MISSING CORE REQUIREMENTS: ${missingFields.join(', ') || 'none'}.`,
       `UNCERTAIN / AMBIGUOUS STT SIGNALS: ${uncertainEntities.length > 0 ? JSON.stringify(uncertainEntities) : 'none'}.`,
       'ONLY reference verified packages from this list:',

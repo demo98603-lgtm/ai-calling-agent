@@ -1742,10 +1742,11 @@ export class VoiceAiEngineService {
           message: utterance,
           temperature: 0.4,
           maxTokens: 120,
-          timeoutMs: 3500,
+          timeoutMs: 2000,
+          thinkingBudget: 0,
         });
         if (geminiRes.text?.trim()) {
-          const safeReply = await this.preventRepetitionWithRegen({
+          let safeReply = await this.preventRepetitionWithRegen({
             candidate: geminiRes.text.trim(),
             utterance,
             history,
@@ -1754,6 +1755,15 @@ export class VoiceAiEngineService {
             apiKey,
             systemPrompt,
           });
+          if (this.isWrongLanguageReply(safeReply, detectedLanguage)) {
+            safeReply = this.preventRepetition(
+              this.buildBdeDeterministicReply(detectedLanguage, utterance, mergedReqs, history),
+              history,
+              detectedLanguage,
+              undefined,
+              mergedReqs,
+            );
+          }
           const geminiMs = Math.round((performance.now() - geminiStart) * 100) / 100;
           return {
             replyText: safeReply,
@@ -1797,6 +1807,26 @@ export class VoiceAiEngineService {
     };
   }
 
+  private isWrongLanguageReply(reply: string, lang: SupportedVoiceLanguage): boolean {
+    const text = (reply || '').trim();
+    if (!text) return false;
+    if (lang === 'hi' || lang === 'hi-en') {
+      if (/[\u0900-\u097F]/.test(text)) return false;
+      if (/\b(aap|aapke|aapko|hum|hamari|main|kya|hai|hain|ji|namaste|dhanyavaad|samajh|bata|kar|rahe|chahiye|theek|bilkul|koi|baat|nahi)\b/i.test(text)) {
+        return false;
+      }
+      return true;
+    }
+    if (lang === 'gu' || lang === 'gu-en') {
+      if (/[\u0A80-\u0AFF]/.test(text)) return false;
+      if (/\b(tame|tamara|tamne|hu|chhe|cho|shu|barabar|aabhar|kaho|kem|nathi|vandho)\b/i.test(text)) {
+        return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
   private buildBdeSystemPrompt(
     lang: SupportedVoiceLanguage,
     stage: ConversationStage,
@@ -1805,13 +1835,20 @@ export class VoiceAiEngineService {
     contact?: CrmContact | null,
     customOverride?: string | null,
   ): string {
+    const strictLangRule =
+      lang === 'gu' || lang === 'gu-en'
+        ? 'CRITICAL LANGUAGE RULE: Customer spoke Gujarati. You MUST reply in natural Gujarati (ગુજરાતી) and NEVER reply in pure English.'
+        : lang === 'hi' || lang === 'hi-en'
+          ? 'CRITICAL LANGUAGE RULE: Customer spoke Hindi/Hinglish. You MUST reply in natural Hindi (Devanagari script or simple Hinglish) and NEVER reply in pure English.'
+          : 'CRITICAL LANGUAGE RULE: Reply in clear, warm Indian English.';
     if (customOverride) {
-      return `${customOverride}\nLanguage: ${lang}. Stage: ${stage}. Collected requirements: ${JSON.stringify(reqs)}. Never repeat greetings.`;
+      return `${customOverride}\n${strictLangRule}\nLanguage: ${lang}. Stage: ${stage}. Collected requirements: ${JSON.stringify(reqs)}. Never repeat greetings.`;
     }
     const introAlreadySpoken = history.some((h) => h.speaker === 'ai' && /nine years|9\+ years|digital transformation|ai and automation/i.test(h.text));
     return [
       'You are Priya, a polite, confident, conversational female AI Business Development Executive calling on behalf of Jarvis Technolabs.',
       'Jarvis Technolabs is a digital transformation and technology company with more than 9 years of experience in AI and automation, custom software, web and mobile applications, product engineering, cloud solutions, and technology modernization.',
+      strictLangRule,
       'STRICT CONVERSATION RULES:',
       '1. Speak naturally like a real female human executive in 1-2 short conversational sentences (max 30 words). Never sound robotic or scripted.',
       '2. Vary your brief acknowledgements ("I understand", "Sure", "Got it", "Absolutely", "બરાબર", "જી") — never repeat the same opener or echo the customer sentence.',

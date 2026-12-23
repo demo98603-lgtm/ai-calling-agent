@@ -2514,5 +2514,44 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
       );
       expect(p3.replyText).toBe('Namaste! Kahan jaana hai?');
     });
+
+    it('uses thinkingBudget=0 and falls back to Hindi when BDE Gemini replies in pure English for hi-en input', async () => {
+      const prevKey = process.env.GEMINI_API_KEY;
+      process.env.GEMINI_API_KEY = 'test-gemini-key';
+      try {
+        const generateResponse = jest.fn().mockResolvedValue({
+          text: "Hi there! Plans depend entirely on what you're building, whether it's custom software, AI, or mobile apps.",
+        });
+        const engine = new VoiceAiEngineService(undefined, { generateResponse } as never);
+        const res = await engine.processTurn({
+          call: {
+            id: 'call-bde-lang-1',
+            language: 'en',
+            conversationStage: 'greeting',
+            extractedRequirements: {},
+          } as never,
+          utterance: 'Aapke paas kaunse kaunse plan hai? Hello, hello.',
+          history: [],
+          settings: {
+            agentName: 'Priya',
+            extraConfig: { personaMode: 'jarvis_bde' },
+          } as never,
+        });
+
+        expect(generateResponse).toHaveBeenCalledWith(
+          expect.objectContaining({
+            thinkingBudget: 0,
+            timeoutMs: 2000,
+            systemPrompt: expect.stringContaining('CRITICAL LANGUAGE RULE'),
+          }),
+        );
+        expect(res.detectedLanguage).toBe('hi-en');
+        expect(res.replyText).not.toContain('Hi there! Plans depend entirely');
+        expect(res.replyText).toMatch(/aap|hamari|jarvis|dhanyavaad|kya|bata/i);
+      } finally {
+        if (prevKey === undefined) delete process.env.GEMINI_API_KEY;
+        else process.env.GEMINI_API_KEY = prevKey;
+      }
+    });
   });
 });

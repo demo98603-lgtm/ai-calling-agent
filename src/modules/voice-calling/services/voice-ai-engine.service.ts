@@ -1232,17 +1232,44 @@ export class VoiceAiEngineService {
         ? (await this.packagesService.list({ activeOnly: true, take: 5 })).items
         : await this.searchMatchingPackages(mergedReqs);
 
-    if (isPackageQuestion && packages.length > 0) {
-      const fastPlanReply = this.buildDeterministicReply(
-        detectedLanguage,
-        mergedReqs,
-        packages,
-        false,
-        baseExisting,
-        true,
-      );
+    if (isPackageQuestion) {
+      if (packages.length > 0) {
+        const fastPlanReply = this.buildDeterministicReply(
+          detectedLanguage,
+          mergedReqs,
+          packages,
+          false,
+          baseExisting,
+          true,
+        );
+        return {
+          replyText: this.preventRepetition(fastPlanReply, history, detectedLanguage, fastPlanReply, mergedReqs),
+          rawTranscript,
+          normalizedTranscript,
+          uncertainEntities: ambiguity.uncertainEntities,
+          needsClarification: false,
+          detectedLanguage,
+          nextStage: 'package_explain',
+          extractedRequirements: mergedReqs,
+          recommendedPackages: packages,
+          selectedPackageId: packages[0]?.id || call.selectedPackageId,
+          shouldTransferToHuman: false,
+          shouldHangup: false,
+          intent,
+          offerWhatsAppShare: false,
+          geminiFirstTokenMs: null,
+          geminiMs: 0,
+          usedFallbackReply: false,
+        };
+      }
+      const popularReply =
+        detectedLanguage === 'gu' || detectedLanguage === 'gu-en'
+          ? 'અમારી પાસે ગોવા, દુબઈ, મનાલી, કાશ્મીર, સિંગાપોર અને થાઈલેન્ડ માટે કસ્ટમ ટૂર પેકેજ ઉપલબ્ધ છે. તમને કયા સ્થળ માટે પેકેજ જોઈએ છે?'
+          : detectedLanguage === 'hi' || detectedLanguage === 'hi-en'
+            ? 'हमारे पास गोवा, दुबई, मनाली, कश्मीर, सिंगापुर और थाईलैंड के कस्टम टूर पैकेज उपलब्ध हैं। आप किस जगह के लिए पैकेज देखना चाहेंगे?'
+            : 'We offer custom holiday packages for Goa, Dubai, Manali, Kashmir, Singapore, and Thailand. Which destination are you interested in?';
       return {
-        replyText: this.preventRepetition(fastPlanReply, history, detectedLanguage, fastPlanReply, mergedReqs),
+        replyText: this.preventRepetition(popularReply, history, detectedLanguage, popularReply, mergedReqs),
         rawTranscript,
         normalizedTranscript,
         uncertainEntities: ambiguity.uncertainEntities,
@@ -1250,8 +1277,8 @@ export class VoiceAiEngineService {
         detectedLanguage,
         nextStage: 'package_explain',
         extractedRequirements: mergedReqs,
-        recommendedPackages: packages,
-        selectedPackageId: packages[0]?.id || call.selectedPackageId,
+        recommendedPackages: [],
+        selectedPackageId: call.selectedPackageId,
         shouldTransferToHuman: false,
         shouldHangup: false,
         intent,

@@ -24,7 +24,7 @@ import {
 import { VoiceCallingService } from './voice-calling.service';
 
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
-export const SPEECH_RMS_THRESHOLD = 0.01;
+export const SPEECH_RMS_THRESHOLD = 0.016;
 export const BARGE_IN_RMS_THRESHOLD = 0.085;
 export const SILENCE_HANGOVER_MS = 650;
 export const ECHO_TAIL_GUARD_MS = 300;

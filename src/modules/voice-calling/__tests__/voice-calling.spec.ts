@@ -2553,5 +2553,30 @@ describe('VoiceCalling Module - Phase 5 Comprehensive Suite', () => {
         else process.env.GEMINI_API_KEY = prevKey;
       }
     });
+
+    it('answers general package questions immediately even when travel_packages is empty and contact has prior destination', async () => {
+      const mockPackages = { list: jest.fn().mockResolvedValue({ items: [] }) };
+      const engine = new VoiceAiEngineService(mockPackages as never);
+      const res = await engine.processTurn({
+        call: {
+          id: 'call-pkg-empty-1',
+          language: 'en',
+          conversationStage: 'greeting',
+          extractedRequirements: {},
+        } as never,
+        utterance: 'Aapke paas kaunsa kaunsa package hai?',
+        history: [],
+        contact: { destination: 'Singapore' } as never,
+        settings: {
+          agentName: 'Jainam AI',
+          extraConfig: { personaMode: 'travel' },
+        } as never,
+      });
+
+      expect(res.geminiMs).toBe(0);
+      expect(res.detectedLanguage).toBe('hi-en');
+      expect(res.replyText).toContain('गोवा');
+      expect(res.replyText).toContain('दुबई');
+    });
   });
 });

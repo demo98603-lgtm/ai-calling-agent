@@ -25,8 +25,8 @@ import { VoiceCallingService } from './voice-calling.service';
 
 export const TWILIO_MEDIA_STREAM_PATH = '/api/voice/streams/twilio';
 export const SPEECH_RMS_THRESHOLD = 0.016;
-export const BARGE_IN_RMS_THRESHOLD = 0.085;
-export const SILENCE_HANGOVER_MS = 650;
+export const BARGE_IN_RMS_THRESHOLD = 0.05;
+export const SILENCE_HANGOVER_MS = 500;
 export const ECHO_TAIL_GUARD_MS = 300;
 
 export function computePcm16Rms(pcm16: Buffer): number {
@@ -506,6 +506,15 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
         session.lastAudioActivityMono = convertDone;
 
         const rms = computePcm16Rms(pcm16k);
+        if (
+          session.pendingMarkName &&
+          !session.activePlayback &&
+          session.playbackTailUntilMono > 0 &&
+          convertDone >= session.playbackTailUntilMono + 1200
+        ) {
+          // Safety release if Twilio 'mark' ack is delayed or dropped so subsequent turns never lock up
+          session.pendingMarkName = null;
+        }
         const inPlaybackOrEchoTail = Boolean(
           session.activePlayback ||
             session.pendingMarkName ||
@@ -898,7 +907,10 @@ export class TwilioMediaStreamBridge implements OnModuleDestroy {
 
     if (!playbackState.cancelled && !session.closed && session.ws.readyState === 1) {
       session.pendingMarkName = turnId;
-      session.playbackTailUntilMono = performance.now() + Math.min(15_000, frames.length * 20) + ECHO_TAIL_GUARD_MS;
+      // When frames were already paced in real-time (frameIntervalMs > 0), only guard the echo tail;
+      // otherwise (frameIntervalMs === 0) account for buffered playback duration.
+      const remainingBufferMs = this.frameIntervalMs > 0 ? 0 : Math.min(15_000, frames.length * 20);
+      session.playbackTailUntilMono = performance.now() + remainingBufferMs + ECHO_TAIL_GUARD_MS;
       session.ws.send(
         JSON.stringify({
           event: 'mark',

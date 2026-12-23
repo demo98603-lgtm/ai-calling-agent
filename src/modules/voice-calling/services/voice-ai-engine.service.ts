@@ -1188,9 +1188,6 @@ export class VoiceAiEngineService {
 
     const baseExisting: Record<string, unknown> = {
       ...(call.extractedRequirements || {}),
-      ...(contact?.destination ? { destination: contact.destination } : {}),
-      ...(contact?.budget ? { budget: contact.budget } : {}),
-      ...(contact?.adults ? { adults: contact.adults } : {}),
     };
     const ambiguity = this.detectSpeechAmbiguity(rawTranscript, normalizedTranscript, confidence);
     const turnOnlyReqs = this.extractRequirementsFromText(rawTranscript, {}, history, confidence);
